@@ -90,6 +90,7 @@ export interface AuthTranslations {
   signingInLabel: string;
   dismissNoticeBtn: string;
   signInAgainBtn: string;
+  retryConnectionBtn?: string;
 }
 
 export const AUTH_TRANSLATIONS: Record<SupportedLanguage, AuthTranslations> = {
@@ -982,9 +983,23 @@ export function getAuthTranslations(lang: SupportedLanguage | string = 'en'): Au
     om: 'Maqaa Telegram (Telegram Username)',
     ti: 'ናይ ቴሌግራም ሽም (Telegram Username)',
   };
+  const retryByLang: Record<string, string> = {
+    en: 'Retry',
+    am: 'እንደገና ሞክር',
+    om: "Irra Deebi'ii Yaali",
+    ti: 'እንደገና ፈትን',
+    so: 'Mar Kale Isku Day',
+    ar: 'إعادة المحاولة',
+    fr: 'Réessayer',
+    es: 'Reintentar',
+    de: 'Erneut versuchen',
+    zh: '重试',
+    sw: 'Jaribu Tena',
+  };
   return {
     ...base,
     telegramLabel: base.telegramLabel || telegramByLang[lang] || 'Telegram Username',
+    retryConnectionBtn: base.retryConnectionBtn || retryByLang[lang] || 'Retry',
   };
 }
 

@@ -359,9 +359,11 @@ export type AdminDeskTab =
   | 'qualifications'
   | 'blog'
   | 'roles'
-  | 'online_tutoring';
+  | 'online_tutoring'
+  | 'pricing'
+  | 'package_requests';
 
-export type ParentDeskTab = 'payments' | 'reports' | 'daily_attendance' | 'request_tutor' | 'support' | 'online_tutoring';
+export type ParentDeskTab = 'payments' | 'reports' | 'daily_attendance' | 'request_tutor' | 'support' | 'online_tutoring' | 'pricing';
 
 export type TutorDeskTab =
   | 'jobs'
@@ -392,6 +394,8 @@ export const ADMIN_DESK_TO_SLUG: Record<AdminDeskTab, string> = {
   blog: 'educational-blog',
   roles: 'sub-admin-permissions',
   online_tutoring: 'online-tutoring-desk',
+  pricing: 'pricing-packages',
+  package_requests: 'package-switch-requests',
 };
 
 export const PARENT_DESK_TO_SLUG: Record<ParentDeskTab, string> = {
@@ -401,6 +405,7 @@ export const PARENT_DESK_TO_SLUG: Record<ParentDeskTab, string> = {
   request_tutor: 'request-custom-tutor',
   support: 'inquiries-guidance',
   online_tutoring: 'online-tutoring-desk',
+  pricing: 'pricing-packages',
 };
 
 export const TUTOR_DESK_TO_SLUG: Record<TutorDeskTab, string> = {
@@ -433,6 +438,8 @@ export const ADMIN_DESK_DISPLAY_LABELS: Record<AdminDeskTab, string> = {
   blog: 'Educational Blog',
   roles: 'Sub-Admin Permissions',
   online_tutoring: 'Online Tutoring Desk',
+  pricing: 'Pricing & Packaging',
+  package_requests: 'Packaging Requests',
 };
 
 export const PARENT_DESK_DISPLAY_LABELS: Record<ParentDeskTab, string> = {
@@ -442,6 +449,7 @@ export const PARENT_DESK_DISPLAY_LABELS: Record<ParentDeskTab, string> = {
   request_tutor: 'Request Custom Tutor',
   support: 'Inquiries & Guidance',
   online_tutoring: 'Online Tutoring Desk',
+  pricing: 'Pricing & Packages',
 };
 
 export const TUTOR_DESK_DISPLAY_LABELS: Record<TutorDeskTab, string> = {
@@ -509,6 +517,14 @@ export function resolveAdminTabFromParam(param?: string | null): AdminDeskTab | 
     'tutorinquirydesk': 'tutor_inquiries',
     'tutor_inquiry_desk': 'tutor_inquiries',
     'tutor-support': 'tutor_inquiries',
+    'pricing-packaging': 'pricing',
+    'pricing-and-packages': 'pricing',
+    'pricing_packages': 'pricing',
+    packages: 'pricing',
+    'package-requests': 'package_requests',
+    'packaging-requests': 'package_requests',
+    'package-switches': 'package_requests',
+    'package_switch_requests': 'package_requests',
   };
   return aliases[clean];
 }
@@ -529,6 +545,9 @@ export function resolveParentTabFromParam(param?: string | null): ParentDeskTab 
     'attendance': 'daily_attendance',
     'request-tutor': 'request_tutor',
     'inquiries-and-guidance': 'support',
+    'pricing-and-packages': 'pricing',
+    'pricing_packages': 'pricing',
+    packages: 'pricing',
   };
   return aliases[clean];
 }

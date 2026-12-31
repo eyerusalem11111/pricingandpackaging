@@ -141,10 +141,10 @@ function isMockOrBlockedRecord(rec: any): boolean {
 
 function isSoftDeletedRecord(rec: any): boolean {
   if (!rec || typeof rec !== 'object') return true;
-  if (rec.deletedAt || rec.isDeleted || rec.deleted) return true;
+  if (rec.deletedAt || rec.isDeleted || rec.deleted || rec.archived) return true;
   const st = String(rec.status || '').trim().toLowerCase();
   const pst = String(rec.profileStatus || '').trim().toUpperCase();
-  return st === 'deleted' || pst === 'DELETED';
+  return st === 'deleted' || st === 'archived' || pst === 'DELETED' || pst === 'ARCHIVED';
 }
 
 function findLowestAvailableSeqNum(usedNums: Set<number>): number {
@@ -644,16 +644,20 @@ export function reindexDisplayIds<T extends DisplayIdRecordLike>(
  * `tutorRegistrations` entries without altering `id`, `uid`, `authUid`, or `ownerUid`.
  * Any unmatched registration entries also pass through `enforceSequentialIds`.
  */
-export function syncTutorRegDisplayIds<TReg extends DisplayIdRecordLike>(
-  compactedTutors: DisplayIdRecordLike[],
+export function syncTutorRegDisplayIds<TReg extends DisplayIdRecordLike & { firebaseUid?: string }>(
+  compactedTutors: Array<DisplayIdRecordLike & { firebaseUid?: string }>,
   tutorRegs: TReg[]
 ): TReg[] {
   if (!Array.isArray(tutorRegs) || tutorRegs.length === 0) return [];
-  const byUid = new Map<string, DisplayIdRecordLike>();
-  const byId = new Map<string, DisplayIdRecordLike>();
-  const byEmail = new Map<string, DisplayIdRecordLike>();
+  const byFirebaseUid = new Map<string, DisplayIdRecordLike & { firebaseUid?: string }>();
+  const byUid = new Map<string, DisplayIdRecordLike & { firebaseUid?: string }>();
+  const byId = new Map<string, DisplayIdRecordLike & { firebaseUid?: string }>();
+  const byEmail = new Map<string, DisplayIdRecordLike & { firebaseUid?: string }>();
 
   for (const t of compactedTutors) {
+    if (!t || isSoftDeletedRecord(t)) continue;
+    const fbUid = String(t.firebaseUid || t.authUid || '').trim();
+    if (fbUid) byFirebaseUid.set(fbUid, t);
     if (t.uid) byUid.set(String(t.uid).trim(), t);
     if (t.id) byId.set(String(t.id).trim(), t);
     if (t.email) byEmail.set(String(t.email).trim().toLowerCase(), t);
@@ -661,10 +665,13 @@ export function syncTutorRegDisplayIds<TReg extends DisplayIdRecordLike>(
 
   let anyUnmatched = false;
   const mapped = tutorRegs.map((reg) => {
+    if (!reg || isSoftDeletedRecord(reg)) return reg;
+    const regFbUid = String(reg.firebaseUid || reg.authUid || '').trim();
     const matched =
+      (regFbUid && byFirebaseUid.get(regFbUid)) ||
       (reg.uid && byUid.get(String(reg.uid).trim())) ||
-      (reg.id && byId.get(String(reg.id).trim())) ||
       (reg.email && byEmail.get(String(reg.email).trim().toLowerCase())) ||
+      (reg.id && byId.get(String(reg.id).trim())) ||
       null;
     if (!matched || !matched.displayId) {
       anyUnmatched = true;

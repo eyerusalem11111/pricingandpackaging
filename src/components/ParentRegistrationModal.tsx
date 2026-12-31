@@ -1,8 +1,21 @@
 import React from 'react';
-const { useState, useEffect, useRef } = React;
-import { ParentRegistration19, SupportedLanguage } from '../types';
+const { useState, useEffect, useRef, useMemo } = React;
+import {
+  ParentRegistration19,
+  PricingCatalogConfig,
+  PricingCurriculumTrackId,
+  PricingPackageTierId,
+  PricingServiceCategoryId,
+  SupportedLanguage,
+} from '../types';
 import { TranslationDictionary } from '../data/translations';
 import { getRegistrationTranslations } from '../data/registrationTranslations';
+import {
+  getRateForTier,
+  inferPricingLevelFromRegistration,
+  resolveLocalizedPricingCatalog,
+} from '../data/pricingPackages';
+import { getPricingTranslations } from '../data/pricingTranslations';
 import { AdorLogo } from './AdorLogo';
 import { syncCredentialsToServer, syncManager, uploadDataUrlToServer } from '../utils/syncManager';
 import { getTabScopedDraftKey } from '../utils/safeStorage';
@@ -68,6 +81,7 @@ interface ParentRegistrationModalProps {
   onSwitchRole?: () => void;
   onSwitchToSignIn?: () => void;
   existingUsers?: UserUniquenessCheckItem[];
+  pricingCatalog?: PricingCatalogConfig;
   t: TranslationDictionary;
   language?: SupportedLanguage;
 }
@@ -79,6 +93,7 @@ export const ParentRegistrationModal: React.FC<ParentRegistrationModalProps> = (
   onSwitchRole: _onSwitchRole,
   onSwitchToSignIn: _onSwitchToSignIn,
   existingUsers = [],
+  pricingCatalog,
   t,
   language = 'en',
 }) => {
@@ -86,6 +101,11 @@ export const ParentRegistrationModal: React.FC<ParentRegistrationModalProps> = (
   const authTr = getAuthTranslations(language);
   const gw = getGatewayTranslations(language);
   const step3Tr = getParentStep3Translations(language);
+  const prTr = useMemo(() => getPricingTranslations(language), [language]);
+  const effectiveCatalog = useMemo(
+    () => resolveLocalizedPricingCatalog(pricingCatalog, language),
+    [pricingCatalog, language]
+  );
   const parentRegMeta = gw.routes['parent-registration'];
   const [currentStep, setCurrentStep] = useState(1);
   const totalSteps = 4;
@@ -138,6 +158,10 @@ export const ParentRegistrationModal: React.FC<ParentRegistrationModalProps> = (
     tutorPreferredTimeBlock: ['Afternoon'],
     hourlySubscriptionTier: '2 hour per day',
     yearlyPlanCommitment: '1-6 Months',
+    selectedPackageTier: 'standard',
+    selectedServiceCategory: 'educational_tutoring',
+    selectedCurriculumTrack: 'ethiopian_national',
+    selectedPricingLevelId: 'edu-nat-5-8',
     specialNeedsTypes: [],
     specialNeedsCustomText: '',
     customLanguageText: '',
@@ -145,6 +169,91 @@ export const ParentRegistrationModal: React.FC<ParentRegistrationModalProps> = (
     transactionReference: '',
     receiptScreenshotUrl: '',
   });
+  const hasManuallyPickedPackageRef = useRef(false);
+
+  const selectedCategory: PricingServiceCategoryId =
+    (formData.selectedServiceCategory as PricingServiceCategoryId) || 'educational_tutoring';
+  const selectedTrack: PricingCurriculumTrackId =
+    selectedCategory === 'educational_tutoring'
+      ? ((formData.selectedCurriculumTrack as PricingCurriculumTrackId) === 'international'
+          ? 'international'
+          : 'ethiopian_national')
+      : 'skill_level';
+
+  const matchingRateRows = useMemo(() => {
+    const activeRows = effectiveCatalog.rateRows.filter(
+      (r) =>
+        r.active !== false &&
+        r.category === selectedCategory &&
+        (selectedCategory !== 'educational_tutoring' || r.curriculumTrack === selectedTrack)
+    );
+    return activeRows.length > 0 ? activeRows : effectiveCatalog.rateRows.filter((r) => r.active !== false);
+  }, [effectiveCatalog.rateRows, selectedCategory, selectedTrack]);
+
+  const activeRateRow = useMemo(() => {
+    return (
+      matchingRateRows.find((r) => r.id === formData.selectedPricingLevelId) || matchingRateRows[0]
+    );
+  }, [matchingRateRows, formData.selectedPricingLevelId]);
+
+  const activeTiersList = useMemo(() => {
+    const active = effectiveCatalog.tiers.filter((tr) => tr.active);
+    return active.length > 0 ? active : effectiveCatalog.tiers;
+  }, [effectiveCatalog.tiers]);
+
+  const activePackageTier = useMemo(() => {
+    return (
+      activeTiersList.find((tr) => tr.id === formData.selectedPackageTier) ||
+      activeTiersList.find((tr) => tr.id === 'standard') ||
+      activeTiersList[0]
+    );
+  }, [activeTiersList, formData.selectedPackageTier]);
+
+  const activeQuotedRate = useMemo(
+    () => getRateForTier(activeRateRow, activePackageTier.id),
+    [activeRateRow, activePackageTier.id]
+  );
+
+  const activeBillingUnit = useMemo(() => {
+    if (selectedCategory === 'educational_tutoring') {
+      return effectiveCatalog.educationalBillingUnitConfirmed
+        ? effectiveCatalog.educationalBillingUnitLabel
+        : activeRateRow?.unitLabel || 'ETB*';
+    }
+    return activeRateRow?.unitLabel || prTr.rateUnitPerHour;
+  }, [
+    selectedCategory,
+    effectiveCatalog.educationalBillingUnitConfirmed,
+    effectiveCatalog.educationalBillingUnitLabel,
+    activeRateRow,
+    prTr.rateUnitPerHour,
+  ]);
+
+  // Auto-align package category/track/level from Step 3 inputs unless parent manually customized in Step 4
+  useEffect(() => {
+    if (!isOpen || hasManuallyPickedPackageRef.current) return;
+    const inferred = inferPricingLevelFromRegistration(
+      effectiveCatalog,
+      formData.studentGradeLevel || [],
+      curriculumType === 'international' ? 'International Curriculum' : 'National Curriculum',
+      formData.tutorProgramSubscription || []
+    );
+    setFormData((prev) => {
+      if (
+        prev.selectedServiceCategory === inferred.category &&
+        prev.selectedCurriculumTrack === inferred.curriculumTrack &&
+        prev.selectedPricingLevelId === inferred.levelRowId
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        selectedServiceCategory: inferred.category,
+        selectedCurriculumTrack: inferred.curriculumTrack,
+        selectedPricingLevelId: inferred.levelRowId,
+      };
+    });
+  }, [isOpen, currentStep, curriculumType, formData.studentGradeLevel, formData.tutorProgramSubscription, effectiveCatalog]);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
@@ -195,6 +304,10 @@ export const ParentRegistrationModal: React.FC<ParentRegistrationModalProps> = (
       tutorPreferredTimeBlock: ['Afternoon'],
       hourlySubscriptionTier: '2 hour per day',
       yearlyPlanCommitment: '1-6 Months',
+      selectedPackageTier: 'standard',
+      selectedServiceCategory: 'educational_tutoring',
+      selectedCurriculumTrack: 'ethiopian_national',
+      selectedPricingLevelId: 'edu-nat-5-8',
       specialNeedsTypes: [],
       specialNeedsCustomText: '',
       customLanguageText: '',
@@ -202,6 +315,7 @@ export const ParentRegistrationModal: React.FC<ParentRegistrationModalProps> = (
       transactionReference: '',
       receiptScreenshotUrl: '',
     });
+    hasManuallyPickedPackageRef.current = false;
     try {
       sessionStorage.removeItem(getTabScopedDraftKey('ador_parent_reg_draft_v1'));
       sessionStorage.removeItem('ador_parent_reg_draft_v1');
@@ -711,6 +825,17 @@ export const ParentRegistrationModal: React.FC<ParentRegistrationModalProps> = (
         preferredTime: resolvedTimeBlocks,
         hourlySubscriptionTier: formData.hourlySubscriptionTier || '2 hour per day',
         yearlyPlanCommitment: formData.yearlyPlanCommitment || '1-6 Months',
+        selectedPackageTier: activePackageTier.id,
+        selectedServiceCategory: selectedCategory,
+        selectedCurriculumTrack: selectedTrack,
+        selectedPricingLevelId: activeRateRow?.id || '',
+        selectedPricingLevelLabel: activeRateRow?.levelLabel || '',
+        quotedRateEtb: activeQuotedRate,
+        pricingBillingUnit: activeBillingUnit,
+        packageBillingUnitConfirmed: effectiveCatalog.educationalBillingUnitConfirmed,
+        packagePaymentRouting: activePackageTier.paymentRoutingLabel,
+        packageReplacementGuarantee: activePackageTier.replacementGuaranteeNote,
+        packageSnapshotVersion: effectiveCatalog.version,
         additionalNotes: formData.additionalNotes || '',
         transactionReference: formData.transactionReference || '',
         receiptScreenshotUrl: compactReceiptUrl,
@@ -2056,6 +2181,285 @@ export const ParentRegistrationModal: React.FC<ParentRegistrationModalProps> = (
                     <p className="text-xs text-[#004AAD]">{reg.parentStep4Desc}</p>
                   </div>
 
+                  {/* Interactive Official Service Package & Pricing Selector (Brochure Seeded + Live Admin Config) */}
+                  <div
+                    dir={language === 'ar' ? 'rtl' : 'ltr'}
+                    className="p-3.5 sm:p-4 rounded-2xl bg-white border-2 border-[#004AAD] space-y-3.5"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#004AAD]/20 pb-2.5">
+                      <div>
+                        <h5 className="text-sm font-black text-[#004AAD]">{prTr.step4SectionTitle}</h5>
+                        <p className="text-[11px] font-medium text-[#004AAD]/85 mt-0.5">{prTr.step4SectionSubtitle}</p>
+                      </div>
+                      {selectedCategory === 'educational_tutoring' && (
+                        <span className="inline-flex items-center px-2.5 py-1 rounded-lg border border-[#004AAD] bg-[#004AAD]/5 text-[#004AAD] text-[10px] font-black uppercase tracking-wide shrink-0">
+                          {effectiveCatalog.educationalBillingUnitConfirmed
+                            ? prTr.billingUnitConfirmedBadge
+                            : effectiveCatalog.educationalBillingPendingBadge || prTr.billingUnitPendingBadge}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* 1. Service Category Selector */}
+                    <div>
+                      <label className="block text-[11px] font-black text-[#004AAD] mb-1.5">
+                        {prTr.selectCategoryLabel}
+                      </label>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {(
+                          [
+                            { id: 'educational_tutoring', label: prTr.catEducational },
+                            { id: 'language_digital_art_spiritual', label: prTr.catLanguageDigitalArtSpiritual },
+                            { id: 'psychological_support', label: prTr.catPsychological },
+                          ] as Array<{ id: PricingServiceCategoryId; label: string }>
+                        ).map((cat) => {
+                          const isCatActive = selectedCategory === cat.id;
+                          return (
+                            <button
+                              key={cat.id}
+                              type="button"
+                              onClick={() => {
+                                hasManuallyPickedPackageRef.current = true;
+                                const nextTrack: PricingCurriculumTrackId =
+                                  cat.id === 'educational_tutoring' ? 'ethiopian_national' : 'skill_level';
+                                const firstRow = effectiveCatalog.rateRows.find(
+                                  (r) =>
+                                    r.active !== false &&
+                                    r.category === cat.id &&
+                                    (cat.id !== 'educational_tutoring' || r.curriculumTrack === nextTrack)
+                                );
+                                setFormData((prev) => ({
+                                  ...prev,
+                                  selectedServiceCategory: cat.id,
+                                  selectedCurriculumTrack: nextTrack,
+                                  selectedPricingLevelId: firstRow?.id || prev.selectedPricingLevelId,
+                                }));
+                              }}
+                              className={`text-start px-3 py-2 rounded-xl border-2 text-[11px] font-bold transition-colors cursor-pointer ${
+                                isCatActive
+                                  ? 'bg-[#004AAD] text-white border-[#004AAD]'
+                                  : 'bg-white text-[#004AAD] border-[#004AAD]/40 hover:border-[#004AAD]'
+                              }`}
+                            >
+                              {cat.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* 2. Curriculum Track (for Educational) & Level Selector */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {selectedCategory === 'educational_tutoring' && (
+                        <div>
+                          <label className="block text-[11px] font-black text-[#004AAD] mb-1">
+                            {prTr.selectCurriculumTrackLabel}
+                          </label>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {(
+                              [
+                                { id: 'ethiopian_national', label: prTr.trackEthiopianNational },
+                                { id: 'international', label: prTr.trackInternational },
+                              ] as Array<{ id: PricingCurriculumTrackId; label: string }>
+                            ).map((tr) => {
+                              const isTrackActive = selectedTrack === tr.id;
+                              return (
+                                <button
+                                  key={tr.id}
+                                  type="button"
+                                  onClick={() => {
+                                    hasManuallyPickedPackageRef.current = true;
+                                    const firstRow = effectiveCatalog.rateRows.find(
+                                      (r) =>
+                                        r.active !== false &&
+                                        r.category === 'educational_tutoring' &&
+                                        r.curriculumTrack === tr.id
+                                    );
+                                    setFormData((prev) => ({
+                                      ...prev,
+                                      selectedCurriculumTrack: tr.id,
+                                      selectedPricingLevelId: firstRow?.id || prev.selectedPricingLevelId,
+                                    }));
+                                  }}
+                                  className={`px-2.5 py-2 rounded-xl border text-[11px] font-bold transition-colors cursor-pointer ${
+                                    isTrackActive
+                                      ? 'bg-[#004AAD] text-white border-[#004AAD]'
+                                      : 'bg-white text-[#004AAD] border-[#004AAD]/40 hover:border-[#004AAD]'
+                                  }`}
+                                >
+                                  {tr.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className={selectedCategory === 'educational_tutoring' ? '' : 'sm:col-span-2'}>
+                        <label className="block text-[11px] font-black text-[#004AAD] mb-1">
+                          {prTr.selectLevelLabel}
+                        </label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {matchingRateRows.map((row) => {
+                            const isRowActive = activeRateRow?.id === row.id;
+                            return (
+                              <button
+                                key={row.id}
+                                type="button"
+                                onClick={() => {
+                                  hasManuallyPickedPackageRef.current = true;
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    selectedPricingLevelId: row.id,
+                                  }));
+                                }}
+                                className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                                  isRowActive
+                                    ? 'bg-[#004AAD] text-white border-[#004AAD]'
+                                    : 'bg-white text-[#004AAD] border-[#004AAD]/40 hover:border-[#004AAD]'
+                                }`}
+                              >
+                                <bdi dir={/[A-Za-z]/.test(row.levelLabel) ? 'ltr' : undefined}>
+                                  {row.levelLabel}
+                                </bdi>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 3. Basic / Standard / Premium Package Comparison Cards */}
+                    <div>
+                      <label className="block text-[11px] font-black text-[#004AAD] mb-1.5">
+                        {prTr.selectPackageTierLabel}
+                      </label>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                        {activeTiersList.map((tier) => {
+                          const isSelected = activePackageTier.id === tier.id;
+                          const rateEtb = getRateForTier(activeRateRow, tier.id);
+                          const tierLocalizedTitle =
+                            tier.id === 'basic'
+                              ? prTr.tierBasicName
+                              : tier.id === 'standard'
+                              ? prTr.tierStandardName
+                              : prTr.tierPremiumName;
+                          const tagline =
+                            selectedCategory === 'educational_tutoring'
+                              ? tier.taglineEducational
+                              : selectedCategory === 'language_digital_art_spiritual'
+                              ? tier.taglineSkills
+                              : tier.taglinePsychological;
+
+                          return (
+                            <button
+                              key={tier.id}
+                              type="button"
+                              onClick={() => {
+                                hasManuallyPickedPackageRef.current = true;
+                                setFormData((prev) => ({
+                                  ...prev,
+                                  selectedPackageTier: tier.id,
+                                }));
+                              }}
+                              className={`text-start p-3 rounded-2xl border-2 transition-all cursor-pointer flex flex-col justify-between gap-2 ${
+                                isSelected
+                                  ? 'bg-[#004AAD] text-white border-[#004AAD] shadow-md'
+                                  : 'bg-white text-[#004AAD] border-[#004AAD]/35 hover:border-[#004AAD]'
+                              }`}
+                            >
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span className="text-xs font-black">
+                                    {tier.title || tierLocalizedTitle}
+                                  </span>
+                                  {(isSelected || tier.featured) && (
+                                    <span
+                                      className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-md border ${
+                                        isSelected
+                                          ? 'bg-white text-[#004AAD] border-white'
+                                          : 'bg-[#004AAD] text-white border-[#004AAD]'
+                                      }`}
+                                    >
+                                      {isSelected ? prTr.selectedLabel : prTr.recommendedLabel}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex items-baseline gap-1.5 pt-0.5">
+                                  <bdi dir="ltr" className="text-xl font-black tabular-nums">
+                                    {rateEtb.toLocaleString()}
+                                  </bdi>
+                                  <bdi
+                                    dir={/[A-Za-z]/.test(activeBillingUnit) && !/[\u0600-\u06FF]/.test(activeBillingUnit) ? 'ltr' : undefined}
+                                    className={`text-[11px] font-bold ${
+                                      isSelected ? 'text-white/90' : 'text-[#004AAD]/80'
+                                    }`}
+                                  >
+                                    {activeBillingUnit}
+                                  </bdi>
+                                </div>
+
+                                <p
+                                  className={`text-[11px] leading-snug font-medium ${
+                                    isSelected ? 'text-white/90' : 'text-[#004AAD]/85'
+                                  }`}
+                                >
+                                  {tagline}
+                                </p>
+
+                                <ul className="space-y-1 pt-1 text-[10px] leading-snug">
+                                  {tier.includedFeatures.slice(0, 3).map((feat, idx) => (
+                                    <li key={idx} className="flex items-start gap-1.5">
+                                      <CheckCircle2 className="w-3 h-3 shrink-0 mt-0.5" />
+                                      <span>{feat}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+
+                              <div
+                                className={`pt-2 border-t text-[10px] font-bold space-y-0.5 ${
+                                  isSelected ? 'border-white/25 text-white/95' : 'border-[#004AAD]/15 text-[#004AAD]'
+                                }`}
+                              >
+                                <p>
+                                  {prTr.paymentRoutingLabel}: {tier.paymentRoutingLabel}
+                                </p>
+                                <p>
+                                  {prTr.replacementGuaranteeLabel}: {tier.replacementGuaranteeNote}
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Selected Rate & Billing Disclaimer Summary */}
+                    <div className="p-3 rounded-xl bg-[#004AAD]/5 border border-[#004AAD]/30 text-[11px] text-[#004AAD] space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-black">
+                        <span>
+                          {prTr.tierSnapshotLabel}: {activePackageTier.title} ·{' '}
+                          <bdi dir={/[A-Za-z]/.test(activeRateRow?.levelLabel || '') ? 'ltr' : undefined}>
+                            {activeRateRow?.levelLabel || ''}
+                          </bdi>
+                        </span>
+                        <span className="tabular-nums">
+                          <bdi dir="ltr">{activeQuotedRate.toLocaleString()}</bdi>{' '}
+                          <bdi dir={/[A-Za-z]/.test(activeBillingUnit) && !/[\u0600-\u06FF]/.test(activeBillingUnit) ? 'ltr' : undefined}>
+                            {activeBillingUnit}
+                          </bdi>
+                        </span>
+                      </div>
+                      <p className="text-[10px] font-medium leading-relaxed text-[#004AAD]/90">
+                        {selectedCategory === 'educational_tutoring'
+                          ? effectiveCatalog.educationalDisclaimerNote
+                          : effectiveCatalog.hourlyDisclaimerNote}
+                      </p>
+                    </div>
+                  </div>
+
                   <div>
                     <label className="block text-xs font-bold text-[#004AAD] mb-1.5">
                       {reg.parentPlanCommitmentLabel}
@@ -2104,23 +2508,43 @@ export const ParentRegistrationModal: React.FC<ParentRegistrationModalProps> = (
                     </p>
                   </div>
 
-                  {/* Ador Tutorial Center Contact Information */}
-                  <div className="p-4 rounded-2xl bg-white border-2 border-[#004AAD] text-xs text-[#004AAD] space-y-2">
-                    <p className="font-black text-[#004AAD] text-sm">Ador Tutorial Center Contact Information</p>
+                  {/* Ador Tutorial Center Contact Information (Official Brochure) */}
+                  <div
+                    dir={language === 'ar' ? 'rtl' : 'ltr'}
+                    className="p-4 rounded-2xl bg-white border-2 border-[#004AAD] text-xs text-[#004AAD] space-y-2"
+                  >
+                    <p className="font-black text-[#004AAD] text-sm">{prTr.contactBrochureTitle}</p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <a href="tel:+251912629431" className="flex items-center gap-2 p-2.5 rounded-xl bg-white border border-[#004AAD] hover:bg-[#004AAD] hover:text-white transition-colors font-bold text-xs">
-                        <Phone className="w-4 h-4 shrink-0" />
-                        <span>Call Hotline: +251 912 629 431</span>
-                      </a>
-                      <a href="tel:+251961173718" className="flex items-center gap-2 p-2.5 rounded-xl bg-white border border-[#004AAD] hover:bg-[#004AAD] hover:text-white transition-colors font-bold text-xs">
-                        <Phone className="w-4 h-4 shrink-0" />
-                        <span>Call Direct: +251 961 173 718</span>
-                      </a>
+                      {(effectiveCatalog.contactPhones || ['+251 912 629 431', '+251 961 173 718']).map((phoneStr, pIdx) => (
+                        <a
+                          key={pIdx}
+                          href={`tel:${phoneStr.replace(/\s+/g, '')}`}
+                          className="flex items-center gap-2 p-2.5 rounded-xl bg-white border border-[#004AAD] hover:bg-[#004AAD] hover:text-white transition-colors font-bold text-xs"
+                        >
+                          <Phone className="w-4 h-4 shrink-0" />
+                          <bdi dir="ltr">{phoneStr}</bdi>
+                        </a>
+                      ))}
                     </div>
-                    <div className="flex items-center justify-between pt-1 flex-wrap gap-2">
-                      <span className="font-medium text-[#004AAD]">Email: info@adortutorial.com</span>
-                      <a href="https://t.me/adortutors" target="_blank" rel="noopener noreferrer" className="font-bold underline text-[#004AAD]">
-                        Telegram: @adortutors
+                    <div className="flex items-center justify-between pt-1 flex-wrap gap-2 text-[11px]">
+                      <span className="font-bold text-[#004AAD]">
+                        {prTr.emailLabel}: <bdi dir="ltr">{effectiveCatalog.contactEmail}</bdi>
+                      </span>
+                      <a
+                        href={effectiveCatalog.contactWebsite}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-bold underline text-[#004AAD]"
+                      >
+                        <bdi dir="ltr">{effectiveCatalog.contactWebsite}</bdi>
+                      </a>
+                      <a
+                        href={effectiveCatalog.contactTelegram}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-bold underline text-[#004AAD]"
+                      >
+                        {prTr.telegramLabel}: <bdi dir="ltr">t.me/ADORTUTORIALACADEMY</bdi>
                       </a>
                     </div>
                   </div>

@@ -17,7 +17,13 @@ import {
   TutorInterviewStatus,
   OnlineTutoringAssignment,
   OnlineTutoringSessionRecord,
-  PaymentNotificationRecord
+  PaymentNotificationRecord,
+  PricingCatalogConfig,
+  PricingPackageTierId,
+  PricingServiceCategoryId,
+  PricingCurriculumTrackId,
+  ParentPackageSwitchRequest,
+  ParentMessageQuery
 } from './types';
 import {
   buildDeterministicInterviewRoomId,
@@ -40,6 +46,9 @@ import { TRANSLATIONS } from './data/translations';
 import { getAuthTranslations } from './data/authTranslations';
 import { getAdminHeaderTranslations } from './data/adminHeaderTranslations';
 import { getAdminInterviewModalTranslations } from './data/adminInterviewModalTranslations';
+import { createDefaultPricingCatalog, normalizePricingCatalog } from './data/pricingPackages';
+import { getPricingTranslations } from './data/pricingTranslations';
+import { getParentPdfAndSwitchTranslations } from './data/parentPdfAndSwitchTranslations';
 import { revokeAllParentPdfBlobUrls, revokeParentPdfBlobUrl } from './utils/parentDetailsPdf';
 import { revokeAllTutorPdfBlobUrls, revokeTutorPdfBlobUrl } from './utils/tutorDetailsPdf';
 import { AlertCircle, UserPlus, RefreshCw } from 'lucide-react';
@@ -99,6 +108,8 @@ import {
   clearSessionOnServer,
   fetchWithTimeoutSafe,
   findDeletedAccountEntry,
+  recordPersistedDeletedAccounts,
+  DeletedAccountEntry,
   ExpiredAccountNotice,
   getStoredExpiredAccountNotice,
   setStoredExpiredAccountNotice,
@@ -116,18 +127,23 @@ import {
   removeStoredRegistration,
   purgeDeletedRecordFromStorage,
   getPersistedDeletedIds,
+  removePersistedDeletedIds,
   isRecordDeletedByMap,
+  isSoftDeletedOrArchivedRecord,
+  clearStaleUidCredentialsAndFlags,
   areEntityArraysEqual,
   wipeUserScopedSessionState,
   writeRoleSessionState,
   getRoleSessionToken,
   clearRoleSessionState,
+  clearAllRoleSessionTokens,
   normalizeSessionRole,
   buildUidScopedKey,
   readOwnerScopedSnapshot,
   writeOwnerScopedSnapshot,
   getActiveOwnerUid,
   setActiveOwnerUid,
+  readTabSessionBinding,
   verifyActiveSnapshotOwner,
   normalizeOwnerUid,
 } from './utils/safeStorage';
@@ -182,26 +198,46 @@ import {
   buildDisplayIdSignature,
 } from './utils/idGenerator';
 
-// Strict identity resolver: When an authenticated user has an email address,
-// we MUST resolve strictly by email so a colliding or stale userId never loads
-// another tutor's or parent's profile (e.g., tutor03@gmail.com).
-function findEntityByEmailOrSafeId<T extends { id?: string; email?: string }>(
+// Strict identity resolver: Resolve active non-deleted/non-archived records by
+// (a) exact immutable firebaseUid, then (b) exact normalized email.
+// Never match a recycled/reusable display ID (e.g. AT001) when email or firebaseUid is present,
+// so adapted slot IDs never collide with deleted ghost accounts or another user.
+function findEntityByEmailOrSafeId<
+  T extends { id?: string; email?: string; firebaseUid?: string; authUid?: string }
+>(
   list: T[],
   userId?: string,
-  userEmail?: string
+  userEmail?: string,
+  firebaseUid?: string
 ): T | undefined {
   if (!Array.isArray(list) || list.length === 0) return undefined;
+  const deletedMap = getPersistedDeletedIds();
   const isActive = (item: any) =>
     Boolean(item) &&
-    String(item.status || '').trim().toLowerCase() !== 'deleted' &&
-    !item.deletedAt;
+    !isSoftDeletedOrArchivedRecord(item) &&
+    !isRecordDeletedByMap(item, deletedMap);
+
   const cleanEmail = (userEmail || '').trim().toLowerCase();
+  if (cleanEmail && MOCK_EMAILS_SET.has(cleanEmail)) {
+    return undefined;
+  }
+
+  const cleanFbUid = String(firebaseUid || '').trim();
+  if (cleanFbUid) {
+    const byFbUid = list.find((item: any) => {
+      if (!isActive(item)) return false;
+      const itemFbUid = String(item.firebaseUid || item.authUid || '').trim();
+      if (!itemFbUid || itemFbUid !== cleanFbUid) return false;
+      const itemEmail = String(item.email || '').trim().toLowerCase();
+      return !cleanEmail || !itemEmail || itemEmail === cleanEmail;
+    });
+    if (byFbUid) return byFbUid;
+  }
+
   if (cleanEmail) {
-    if (MOCK_EMAILS_SET.has(cleanEmail)) {
-      return undefined;
-    }
     return list.find(item => isActive(item) && (item.email || '').trim().toLowerCase() === cleanEmail);
   }
+
   const cleanId = (userId || '').trim();
   if (cleanId) {
     if (MOCK_IDS_SET.has(cleanId) || cleanId.toLowerCase() === 'tutor03') return undefined;
@@ -214,13 +250,19 @@ function findEntityByEmailOrSafeId<T extends { id?: string; email?: string }>(
 }
 
 function isSameEntityAccount(
-  rec: { id?: string; email?: string } | null | undefined,
+  rec: { id?: string; email?: string; firebaseUid?: string; authUid?: string } | null | undefined,
   targetId?: string,
-  targetEmail?: string
+  targetEmail?: string,
+  targetFirebaseUid?: string
 ): boolean {
   if (!rec) return false;
   const recEmail = String(rec.email || '').trim().toLowerCase();
   const cleanEmail = String(targetEmail || '').trim().toLowerCase();
+  const recFbUid = String(rec.firebaseUid || rec.authUid || '').trim();
+  const cleanFbUid = String(targetFirebaseUid || '').trim();
+  if (recFbUid && cleanFbUid && recFbUid === cleanFbUid) {
+    return !recEmail || !cleanEmail || recEmail === cleanEmail;
+  }
   if (recEmail && cleanEmail) {
     return recEmail === cleanEmail;
   }
@@ -290,18 +332,22 @@ function isUserAccountDeletedOrExpired(
   const role = user.role;
   const emailKey = String(user.email || '').trim().toLowerCase();
   const idKey = String(user.id || '').trim();
+  const fbUidKey = String((user as any).firebaseUid || '').trim();
   const deletedMap = deletedMapArg || getPersistedDeletedIds();
 
   const isActiveRecord = (rec: any): boolean =>
     Boolean(rec) &&
-    String(rec.status || '').trim().toLowerCase() !== 'deleted' &&
-    !rec.deletedAt &&
+    !isSoftDeletedOrArchivedRecord(rec) &&
     !isRecordDeletedByMap(rec, deletedMap);
 
   const matchesIdentity = (rec: any): boolean => {
     if (!rec || typeof rec !== 'object') return false;
     const rEmail = String(rec.email || rec.parentEmail || rec.tutorEmail || '').trim().toLowerCase();
     const rId = String(rec.id || rec.parentId || rec.tutorId || '').trim();
+    const rFbUid = String(rec.firebaseUid || rec.authUid || '').trim();
+    if (fbUidKey && rFbUid && rFbUid === fbUidKey) {
+      return !emailKey || !rEmail || rEmail === emailKey;
+    }
     // Strict email isolation: never treat another account sharing a sequential ID as the same user
     if (emailKey) {
       if (rEmail) return rEmail === emailKey;
@@ -342,16 +388,47 @@ function isUserAccountDeletedOrExpired(
     } catch {}
   }
 
-  const roleRecords = role === 'parent' ? allParents : [...allTutors, ...allTutorRegs];
+  const pendingRoleRegs = getStoredRegistrations().filter((r: any) =>
+    role === 'parent'
+      ? Boolean(r && (r.role === 'parent' || r.parentFullName))
+      : Boolean(r && (r.role === 'tutor' || r.fullName))
+  );
+  const roleRecords =
+    role === 'parent'
+      ? [...allParents, ...pendingRoleRegs]
+      : [...allTutors, ...allTutorRegs, ...pendingRoleRegs];
   const matchedActive = roleRecords.find((r) => matchesIdentity(r) && isActiveRecord(r));
-  const delEntry = findDeletedAccountEntry(role, idKey, emailKey);
+  // When emailKey or fbUidKey is present, never query ador_deleted_accounts by reusable sequential idKey alone
+  const delEntry = findDeletedAccountEntry(role, !emailKey && !fbUidKey ? idKey : '', emailKey, fbUidKey);
 
-  // If a newer active record exists (e.g. user re-registered after deletion), allow access
+  // If an active or pending non-deleted record resolves for this exact firebaseUid / email:
   if (matchedActive) {
+    if (!delEntry) {
+      return false;
+    }
     const activeCreated = Number((matchedActive as any).createdAt || 0);
     const activeRestored = Number((matchedActive as any).restoredAt || 0);
+    const activeApproved = Number((matchedActive as any).approvedAt || 0);
+    const activeUpdated = Number((matchedActive as any).updatedAt || 0);
+    const isExplicitPending =
+      (matchedActive as any).status === 'pending_review' ||
+      (matchedActive as any).status === 'pending' ||
+      (matchedActive as any).profileStatus === 'PENDING_VERIFICATION' ||
+      (matchedActive as any).accreditationStatus === 'pending';
     const delAt = Number(delEntry?.deletedAt || 0);
-    if (delAt <= 0 || activeRestored > delAt || activeCreated > delAt + 500) {
+    const delFbUid = String(delEntry?.firebaseUid || '').trim();
+    const migratedNewFbUid = Boolean(
+      fbUidKey && delFbUid && fbUidKey !== delFbUid && Math.max(activeCreated, activeUpdated) > delAt
+    );
+    if (
+      delAt <= 0 ||
+      activeRestored > delAt ||
+      activeApproved > delAt ||
+      activeCreated > delAt + 500 ||
+      activeUpdated > delAt + 500 ||
+      migratedNewFbUid ||
+      (isExplicitPending && activeUpdated >= delAt)
+    ) {
       return false;
     }
   }
@@ -360,7 +437,7 @@ function isUserAccountDeletedOrExpired(
     return true;
   }
 
-  if (!emailKey && idKey && isRecordDeletedByMap({ id: idKey }, deletedMap)) {
+  if (!emailKey && !fbUidKey && idKey && isRecordDeletedByMap({ id: idKey }, deletedMap)) {
     return true;
   }
 
@@ -675,63 +752,43 @@ export default function App() {
     };
   });
 
+  const [firebaseAuthResolved, setFirebaseAuthResolved] = useState<boolean>(false);
   const [authStatus, setAuthStatus] = useState<'loading' | 'authenticated' | 'unauthenticated'>(() =>
-    currentUser.role !== 'guest' ? 'authenticated' : 'unauthenticated'
+    currentUser.role === 'tutor' ? 'loading' : currentUser.role !== 'guest' ? 'authenticated' : 'unauthenticated'
   );
-  const [tutorProfileStatus, setTutorProfileStatus] = useState<'idle' | 'loading' | 'resolved' | 'error'>(() =>
-    currentUser.role === 'tutor' ? 'loading' : 'idle'
+  const [tutorProfileStatus, setTutorProfileStatus] = useState<'idle' | 'booting' | 'loading' | 'resolved' | 'error'>(() =>
+    currentUser.role === 'tutor' ? 'booting' : 'idle'
   );
   const [tutorFetchError, setTutorFetchError] = useState<string | null>(null);
+  const [tutorRetryNonce, setTutorRetryNonce] = useState<number>(0);
+  const pendingSessionSyncRef = useRef<Promise<unknown> | null>(null);
+
+  const logAuthBounce = useCallback((reasonCode: string, details?: Record<string, unknown>) => {
+    console.warn(`[AdorAuthBounce] ${reasonCode}`, {
+      reasonCode,
+      ...details,
+    });
+  }, []);
 
   useEffect(() => {
-    if (currentUser.role !== 'tutor') {
-      setTutorProfileStatus('idle');
-      setTutorFetchError(null);
-      return;
+    if (currentUser.role === 'guest') {
+      setAuthStatus('unauthenticated');
+    } else if (currentUser.role === 'tutor' && !firebaseAuthResolved) {
+      setAuthStatus('loading');
+    } else {
+      setAuthStatus('authenticated');
     }
-    setTutorProfileStatus('loading');
-    setTutorFetchError(null);
-
-    const controller = new AbortController();
-    let isCancelled = false;
-    let timerId: ReturnType<typeof setTimeout> | null = null;
-
-    const resolveTutor = async () => {
-      try {
-        timerId = setTimeout(() => {
-          if (!isCancelled) {
-            controller.abort();
-            setTutorProfileStatus('error');
-            setTutorFetchError('Profile resolution timed out (8s). Please check connection and retry.');
-          }
-        }, 8000);
-
-        await syncManager.pullUnifiedStateFromServer(false);
-        if (isCancelled) return;
-
-        setTutorProfileStatus('resolved');
-      } catch (err: any) {
-        if (!isCancelled) {
-          setTutorProfileStatus('error');
-          setTutorFetchError(err?.message || 'Failed to resolve tutor profile.');
-        }
-      } finally {
-        if (timerId !== null) clearTimeout(timerId);
-      }
-    };
-
-    void resolveTutor();
-
-    return () => {
-      isCancelled = true;
-      controller.abort();
-      if (timerId !== null) clearTimeout(timerId);
-    };
-  }, [currentUser.id, currentUser.email, currentUser.role]);
+  }, [currentUser.role, firebaseAuthResolved]);
 
   const authEpochRef = useRef<number>(0);
   const isSigningOutRef = useRef<boolean>(false);
   const userOpenedSignInRef = useRef<boolean>(false);
+  const guestInitialPulledRef = useRef<boolean>(false);
+  const [syncConnectionNotice, setSyncConnectionNotice] = useState<{
+    status: 'circuit_open' | 'degraded';
+    reason: string;
+  } | null>(null);
+  const [isRetryingSync, setIsRetryingSync] = useState<boolean>(false);
   const currentUserRef = useRef<CurrentUser>(currentUser);
   currentUserRef.current = currentUser;
   const hydratedOwnerUidRef = useRef<string>('');
@@ -1270,6 +1327,24 @@ export default function App() {
     persistAndBroadcast('ador_educational_blog_posts', educationalBlogPosts);
   }, [educationalBlogPosts]);
 
+  // Official Ador Pricing & Packages Catalog State (Editable by Admin, synced live)
+  const [pricingPackages, setPricingPackages] = useState<PricingCatalogConfig[]>(() => {
+    try {
+      const saved = safeStorage.getItem('ador_pricing_packages');
+      if (saved !== null) {
+        const parsed = JSON.parse(saved);
+        return [normalizePricingCatalog(parsed)];
+      }
+    } catch {}
+    return [createDefaultPricingCatalog()];
+  });
+
+  useEffect(() => {
+    persistAndBroadcast('ador_pricing_packages', pricingPackages);
+  }, [pricingPackages]);
+
+  const pricingCatalog = useMemo(() => normalizePricingCatalog(pricingPackages), [pricingPackages]);
+
   // Modals & Notifications State
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [isNewJobModalOpen, setIsNewJobModalOpen] = useState(false);
@@ -1513,13 +1588,12 @@ export default function App() {
     url: '',
   });
 
-  // Aggregate all ACTIVE registered accounts across roles (excluding deleted/purged records so deleted users can re-register)
+  // Aggregate all ACTIVE registered accounts across roles (excluding deleted/archived/purged records so deleted users or reused slots never collide)
   const allExistingUsers: UserUniquenessCheckItem[] = useMemo(() => {
     const deletedMap = getPersistedDeletedIds();
     const isDeletedRec = (rec: any) =>
       !rec ||
-      String(rec.status || '').trim().toLowerCase() === 'deleted' ||
-      Boolean(rec.deletedAt) ||
+      isSoftDeletedOrArchivedRecord(rec) ||
       isRecordDeletedByMap(rec, deletedMap);
     const list: UserUniquenessCheckItem[] = [];
     tutors.forEach(t => {
@@ -1553,23 +1627,24 @@ export default function App() {
     return list;
   }, [tutors, tutorRegistrations, parentRegistrations, subAdmins]);
 
-  // Resolve current tutor profile when user is a tutor (strictly email-first to prevent ID collision across accounts)
+  // Resolve current tutor profile when user is a tutor (firebaseUid first, then normalized email)
   const currentTutorProfile: TutorProfile = useMemo(() => {
     const cleanEmail = (currentUser.email || '').trim().toLowerCase();
-    let found = findEntityByEmailOrSafeId(tutors, currentUser.id, cleanEmail);
-    let regFound = findEntityByEmailOrSafeId(tutorRegistrations, currentUser.id, cleanEmail);
+    const fbUid = String((currentUser as any).firebaseUid || '').trim();
+    let found = findEntityByEmailOrSafeId(tutors, currentUser.id, cleanEmail, fbUid);
+    let regFound = findEntityByEmailOrSafeId(tutorRegistrations, currentUser.id, cleanEmail, fbUid);
     if (!found || !regFound) {
       try {
         if (!found) {
           const rawTutors = safeStorage.getItem('ador_tutors');
           if (rawTutors) {
-            found = findEntityByEmailOrSafeId(JSON.parse(rawTutors), currentUser.id, cleanEmail);
+            found = findEntityByEmailOrSafeId(JSON.parse(rawTutors), currentUser.id, cleanEmail, fbUid);
           }
         }
         if (!regFound) {
           const rawRegs = safeStorage.getItem('ador_tutor_registrations');
           if (rawRegs) {
-            regFound = findEntityByEmailOrSafeId(JSON.parse(rawRegs), currentUser.id, cleanEmail);
+            regFound = findEntityByEmailOrSafeId(JSON.parse(rawRegs), currentUser.id, cleanEmail, fbUid);
           }
         }
       } catch {}
@@ -1619,6 +1694,7 @@ export default function App() {
       (isMembership500Verified ||
         found?.profileStatus === 'PROFILE_APPROVED' ||
         found?.accreditationStatus === 'approved' ||
+        (found as any)?.status === 'approved' ||
         (regFound as any)?.profileStatus === 'PROFILE_APPROVED' ||
         (regFound as any)?.accreditationStatus === 'approved' ||
         regFound?.status === 'approved' ||
@@ -1749,13 +1825,106 @@ export default function App() {
   useEffect(() => {
     if (currentUser.role === 'tutor') {
       const cleanEmail = (currentUser.email || '').trim().toLowerCase();
-      const matchedTutor = findEntityByEmailOrSafeId(tutors, currentUser.id, cleanEmail);
-      const matchedReg = findEntityByEmailOrSafeId(tutorRegistrations, currentUser.id, cleanEmail);
+      const fbUid = String((currentUser as any).firebaseUid || '').trim();
+      const matchedTutor = findEntityByEmailOrSafeId(tutors, currentUser.id, cleanEmail, fbUid);
+      const matchedReg = findEntityByEmailOrSafeId(tutorRegistrations, currentUser.id, cleanEmail, fbUid);
       const canonicalId = matchedTutor?.id || matchedReg?.id;
       const tTime = Number((matchedTutor as any)?.updatedAt || 0);
       const rTime = Number((matchedReg as any)?.updatedAt || 0);
       const primary: any = tTime >= rTime ? (matchedTutor || matchedReg) : (matchedReg || matchedTutor);
       const secondary: any = tTime >= rTime ? matchedReg : matchedTutor;
+
+      // Safely bind/migrate firebaseUid onto active tutor records when resolved by normalized email
+      if (fbUid && (matchedTutor || matchedReg)) {
+        const tutorNeedsFbBind = Boolean(
+          matchedTutor && String((matchedTutor as any).firebaseUid || '').trim() !== fbUid
+        );
+        const regNeedsFbBind = Boolean(
+          matchedReg && String((matchedReg as any).firebaseUid || '').trim() !== fbUid
+        );
+        if (tutorNeedsFbBind || regNeedsFbBind) {
+          const staleOldUids = Array.from(
+            new Set(
+              [
+                (matchedTutor as any)?.firebaseUid,
+                (matchedTutor as any)?.authUid,
+                (matchedReg as any)?.firebaseUid,
+                (matchedReg as any)?.authUid,
+              ]
+                .map((v) => String(v || '').trim())
+                .filter((v) => v && v !== fbUid)
+            )
+          );
+          if (staleOldUids.length > 0) {
+            logAuthBounce('uid_mismatch', {
+              role: 'tutor',
+              email: cleanEmail,
+              userId: currentUser.id,
+              firebaseUid: fbUid,
+              staleOldUids,
+            });
+            clearStaleUidCredentialsAndFlags(staleOldUids);
+          }
+          clearPersistedDeletedAccounts([
+            ...(cleanEmail ? [cleanEmail] : []),
+            fbUid,
+            `uid:${fbUid}`,
+            ...staleOldUids,
+          ]);
+          removePersistedDeletedIds([
+            ...(cleanEmail ? [cleanEmail] : []),
+            fbUid,
+            `uid:${fbUid}`,
+            ...staleOldUids,
+          ]);
+
+          const migrateTs = Date.now();
+          let migratedTutorRec: TutorProfile | null = null;
+          let migratedRegRec: TutorRegistration21 | null = null;
+          if (tutorNeedsFbBind && matchedTutor) {
+            setTutors((prev) => {
+              const next = prev.map((t) => {
+                if (t.id !== matchedTutor.id) return t;
+                const copy: any = { ...t, firebaseUid: fbUid, updatedAt: Math.max(Number((t as any).updatedAt || 0), migrateTs) };
+                delete copy.deletedAt;
+                delete copy.isDeleted;
+                delete copy.deleted;
+                delete copy.archived;
+                migratedTutorRec = copy;
+                return copy;
+              });
+              safeStorage.setItem('ador_tutors', JSON.stringify(next));
+              syncManager.broadcast('ador_tutors', next, false);
+              return next;
+            });
+          }
+          if (regNeedsFbBind && matchedReg) {
+            setTutorRegistrations((prev) => {
+              const next = prev.map((r) => {
+                if (r.id !== matchedReg.id) return r;
+                const copy: any = { ...r, firebaseUid: fbUid, updatedAt: Math.max(Number((r as any).updatedAt || 0), migrateTs) };
+                delete copy.deletedAt;
+                delete copy.isDeleted;
+                delete copy.deleted;
+                delete copy.archived;
+                migratedRegRec = copy;
+                return copy;
+              });
+              safeStorage.setItem('ador_tutor_registrations', JSON.stringify(next));
+              syncManager.broadcast('ador_tutor_registrations', next, false);
+              return next;
+            });
+          }
+          if (migratedTutorRec || migratedRegRec) {
+            syncManager
+              .commitStateMutationToServer({
+                ...(migratedTutorRec ? { tutors: [migratedTutorRec] } : {}),
+                ...(migratedRegRec ? { tutorRegistrations: [migratedRegRec] } : {}),
+              })
+              .catch(() => {});
+          }
+        }
+      }
 
       const isDeclined =
         primary?.profileStatus === 'DECLINED' ||
@@ -1783,6 +1952,7 @@ export default function App() {
         (isFeeVerified ||
           matchedTutor?.profileStatus === 'PROFILE_APPROVED' ||
           matchedTutor?.accreditationStatus === 'approved' ||
+          (matchedTutor as any)?.status === 'approved' ||
           matchedReg?.profileStatus === 'PROFILE_APPROVED' ||
           matchedReg?.accreditationStatus === 'approved' ||
           matchedReg?.status === 'approved');
@@ -1820,6 +1990,18 @@ export default function App() {
         resolvedInterview.interviewScheduledAt !== (currentUser.interviewScheduledAt || '') ||
         resolvedInterview.interviewNotes !== (currentUser.interviewNotes || '')
       ) {
+        if (canonicalId && canonicalId !== currentUser.id) {
+          const nextCanonicalUid = normalizeOwnerUid(canonicalId);
+          if (nextCanonicalUid) {
+            prevAuthUidRef.current = nextCanonicalUid;
+            if (hydratedOwnerUidRef.current) {
+              hydratedOwnerUidRef.current = nextCanonicalUid;
+            }
+            setActiveOwnerUid(nextCanonicalUid);
+            syncManager.setActiveOwnerUid(nextCanonicalUid);
+            writeRoleSessionState({ ...currentUser, id: canonicalId }, undefined, activeView);
+          }
+        }
         setCurrentUser(prev => ({
           ...prev,
           id: canonicalId || prev.id,
@@ -1848,6 +2030,18 @@ export default function App() {
       const isNowVerified = matchedParent?.status === 'verified' || Boolean(matchedPayment);
       const nextAvatar = pickProfilePhotoFromRecord(matchedParent) || pickProfilePhotoFromRecord(currentUser);
       if ((isNowVerified && currentUser.isVerified === false) || (canonicalId && canonicalId !== currentUser.id) || (nextAvatar && nextAvatar !== currentUser.avatarUrl)) {
+        if (canonicalId && canonicalId !== currentUser.id) {
+          const nextCanonicalUid = normalizeOwnerUid(canonicalId);
+          if (nextCanonicalUid) {
+            prevAuthUidRef.current = nextCanonicalUid;
+            if (hydratedOwnerUidRef.current) {
+              hydratedOwnerUidRef.current = nextCanonicalUid;
+            }
+            setActiveOwnerUid(nextCanonicalUid);
+            syncManager.setActiveOwnerUid(nextCanonicalUid);
+            writeRoleSessionState({ ...currentUser, id: canonicalId }, undefined, activeView);
+          }
+        }
         setCurrentUser(prev => ({
           ...prev,
           id: canonicalId || prev.id,
@@ -2266,7 +2460,8 @@ export default function App() {
         !hasExitedPortal &&
         !hasExitedToWebsite &&
         currentUser.role !== 'guest' &&
-        safeStorage.getItem('ador_active_view') === currentUser.role
+        (safeStorage.getItem('ador_active_view') === currentUser.role ||
+          Date.now() - Number((window as any).__adorLastSignInPullAt || 0) < 3500)
       ) {
         return;
       }
@@ -2324,11 +2519,32 @@ export default function App() {
       const activeTabUser = currentUserRef.current;
       const activeUid = normalizeOwnerUid(activeTabUser.id);
       const storedOwnerUid = getActiveOwnerUid();
-      const hasOwnerMismatch =
+      const bindingSnap = readTabSessionBinding();
+      const bindingEmail = String(bindingSnap?.email || '').trim().toLowerCase();
+      const activeEmail = String(activeTabUser.email || '').trim().toLowerCase();
+      const isSameEmailTransition = Boolean(activeUid && bindingEmail && activeEmail && bindingEmail === activeEmail);
+      const rawOwnerMismatch =
         activeTabUser.role !== 'guest' &&
         (!activeUid || !verifyActiveSnapshotOwner(activeUid) || (storedOwnerUid && storedOwnerUid !== activeUid));
 
+      if (rawOwnerMismatch && isSameEmailTransition) {
+        setActiveOwnerUid(activeUid);
+        syncManager.setActiveOwnerUid(activeUid);
+        writeRoleSessionState(activeTabUser, undefined, activeTabUser.role);
+      }
+
+      const hasOwnerMismatch = rawOwnerMismatch && !isSameEmailTransition;
+
       if (hasExitedPortal || hasOwnerMismatch) {
+        if (hasOwnerMismatch) {
+          logAuthBounce('owner_mismatch', {
+            source: 'handlePageShow',
+            role: activeTabUser.role,
+            userId: activeTabUser.id,
+            storedOwnerUid,
+            email: activeTabUser.email,
+          });
+        }
         const prevRole = activeTabUser.role;
         const prevEmail = activeTabUser.email;
         void import('./firebase').then((m) => m.unsubscribeAllActiveListeners()).catch(() => {});
@@ -2362,6 +2578,12 @@ export default function App() {
           .revalidateActiveSession(activeTabUser.role, activeTabUser.id, activeTabUser.email)
           .then((ok) => {
             if (!ok) {
+              logAuthBounce('account_deleted', {
+                source: 'handlePageShow_revalidate',
+                role: activeTabUser.role,
+                userId: activeTabUser.id,
+                email: activeTabUser.email,
+              });
               void import('./firebase').then((m) => m.unsubscribeAllActiveListeners()).catch(() => {});
               syncManager.resetCachesForSessionChange();
               wipeUserScopedSessionState({
@@ -2602,16 +2824,18 @@ export default function App() {
                 exitedNow = window.sessionStorage?.getItem('ador_exited_portal') === 'true';
                 exitedToWebsiteNow = window.sessionStorage?.getItem('ador_exited_to_website') === 'true';
               } catch {}
-              if (authEpochRef.current !== reqEpoch || isSigningOutRef.current || exitedNow || exitedToWebsiteNow) {
+              if (authEpochRef.current !== reqEpoch || isSigningOutRef.current || exitedNow || exitedToWebsiteNow || currentUserRef.current.role !== 'guest') {
                 return;
               }
               const data = raw?.data && typeof raw.data === 'object' ? raw.data : raw;
               if (data?.accountDeleted === true) {
+                logAuthBounce('account_deleted', { source: 'rehydrateSessionAndState', role: data.role });
                 const expRole: 'parent' | 'tutor' = data.role === 'parent' ? 'parent' : 'tutor';
                 dispatchAccountExpiredEvent(expRole, undefined, undefined, true);
                 return;
               }
               if (data?.sessionRevoked === true) {
+                logAuthBounce(data.reason || 'session_revoked', { source: 'rehydrateSessionAndState', role: data.role || hintedRole });
                 const resetRole = normalizeSessionRole(data.role || hintedRole) || 'parent';
                 dispatchSessionResetEvent(resetRole, undefined, undefined, data.reason || 'session_revoked');
                 return;
@@ -2741,12 +2965,22 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  // Firebase onAuthStateChanged teardown guard: clears all previous ador:* keys, in-memory stores, and listeners on account switch
+  // Firebase onAuthStateChanged teardown guard: resolve initial Firebase auth readiness and guard against genuine account switches
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined') {
+      setFirebaseAuthResolved(true);
+      return;
+    }
     let cancelled = false;
     let firebaseUnsub: (() => void) | null = null;
     let lastFirebaseUid = '';
+
+    // Failsafe so offline / blocked Firebase never stalls tutor dashboard booting
+    const fallbackTimer = window.setTimeout(() => {
+      if (!cancelled) {
+        setFirebaseAuthResolved(true);
+      }
+    }, 2500);
 
     const attach = async () => {
       try {
@@ -2754,53 +2988,80 @@ export default function App() {
           import('firebase/auth'),
           import('./firebase'),
         ]);
-        if (cancelled || !firebaseMod?.auth) return;
+        if (cancelled || !firebaseMod?.auth) {
+          if (!cancelled) setFirebaseAuthResolved(true);
+          return;
+        }
         firebaseUnsub = onAuthStateChanged(firebaseMod.auth, (fbUser) => {
+          if (cancelled) return;
+          setFirebaseAuthResolved(true);
           const nextFbUid = normalizeOwnerUid(fbUser?.uid || '');
-          if (lastFirebaseUid && nextFbUid !== lastFirebaseUid) {
-            const activeUser = currentUserRef.current;
-            firebaseMod.unsubscribeAllActiveListeners();
-            syncManager.resetCachesForSessionChange();
-            wipeUserScopedSessionState({
-              userId: activeUser.id,
-              role: activeUser.role !== 'guest' ? activeUser.role : undefined,
-              email: activeUser.email,
-              clearPrivateCollections: true,
-            });
-            resetInMemoryPortalStores();
-            const guestUser: CurrentUser = {
-              id: 'guest',
-              role: 'guest',
-              name: 'Guest Visitor',
-              email: '',
-            };
-            currentUserRef.current = guestUser;
-            setCurrentUser(guestUser);
-            setActiveView('website');
-            userOpenedSignInRef.current = true;
-            setIsSignInOpen(true);
+          const activeUser = currentUserRef.current;
+          const fbEmail = String(fbUser?.email || '').trim().toLowerCase();
+          const activeEmail = String(activeUser.email || '').trim().toLowerCase();
+          const activeFbUid = normalizeOwnerUid(String((activeUser as any).firebaseUid || ''));
+
+          // Only treat Firebase Auth changes as an account switch when a DIFFERENT non-empty Firebase account is active
+          if (nextFbUid && activeUser.role !== 'guest') {
+            const matchesEmail = Boolean(fbEmail && activeEmail) && fbEmail === activeEmail;
+            const matchesUid = Boolean(activeFbUid) && nextFbUid === activeFbUid;
+            const isDifferentAccount =
+              Boolean(fbEmail && activeEmail && fbEmail !== activeEmail) ||
+              (!fbEmail && Boolean(activeFbUid) && nextFbUid !== activeFbUid) ||
+              (Boolean(lastFirebaseUid && nextFbUid !== lastFirebaseUid) && !matchesEmail && !matchesUid);
+
+            if (isDifferentAccount) {
+              logAuthBounce('firebase_auth_switch', {
+                role: activeUser.role,
+                activeEmail,
+                fbEmail,
+                activeFbUid,
+                nextFbUid,
+                lastFirebaseUid,
+              });
+              firebaseMod.unsubscribeAllActiveListeners();
+              syncManager.resetCachesForSessionChange();
+              wipeUserScopedSessionState({
+                userId: activeUser.id,
+                role: activeUser.role,
+                email: activeUser.email,
+                clearPrivateCollections: true,
+              });
+              resetInMemoryPortalStores();
+              const guestUser: CurrentUser = {
+                id: 'guest',
+                role: 'guest',
+                name: 'Guest Visitor',
+                email: '',
+              };
+              currentUserRef.current = guestUser;
+              setCurrentUser(guestUser);
+              setActiveView('website');
+              userOpenedSignInRef.current = true;
+              setIsSignInOpen(true);
+            }
           }
-          lastFirebaseUid = nextFbUid;
+          if (nextFbUid) {
+            lastFirebaseUid = nextFbUid;
+          }
         });
         firebaseMod.registerActiveListener(firebaseUnsub);
       } catch {
-        // Non-blocking when Firebase auth is unavailable
+        if (!cancelled) setFirebaseAuthResolved(true);
       }
     };
 
-    const timer = window.setTimeout(() => {
-      void attach();
-    }, 300);
+    void attach();
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(fallbackTimer);
       if (firebaseUnsub) {
         try {
           firebaseUnsub();
         } catch {}
       }
     };
-  }, [resetInMemoryPortalStores]);
+  }, [resetInMemoryPortalStores, logAuthBounce]);
 
   // Instant First Paint: Hydrate dashboard shell and cached snapshot strictly scoped to `ador:${uid}:${role}:${locale}`
   useEffect(() => {
@@ -2815,6 +3076,13 @@ export default function App() {
       syncManager.setActiveOwnerUid('');
       setActiveOwnerUid('');
       syncManager.setDashboardContext('guest', '');
+      setSyncConnectionNotice(null);
+      if (guestInitialPulledRef.current || document.hidden || syncManager.isCircuitBreakerOpen()) {
+        setHasHydratedServerState(true);
+        setIsSyncingLive(false);
+        return;
+      }
+      guestInitialPulledRef.current = true;
       setIsSyncingLive(true);
       const fetchPromise = syncManager.pullUnifiedStateFromServer(true);
       const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 3500));
@@ -2830,28 +3098,45 @@ export default function App() {
     }
 
     if (!verifyActiveSnapshotOwner(userId)) {
-      hydratedOwnerUidRef.current = '';
-      void import('./firebase').then((m) => m.unsubscribeAllActiveListeners()).catch(() => {});
-      syncManager.resetCachesForSessionChange();
-      wipeUserScopedSessionState({
-        userId: currentUser.id,
-        role,
-        email: currentUser.email,
-        clearPrivateCollections: true,
-      });
-      resetInMemoryPortalStores();
-      const guestUser: CurrentUser = {
-        id: 'guest',
-        role: 'guest',
-        name: 'Guest Visitor',
-        email: '',
-      };
-      currentUserRef.current = guestUser;
-      setCurrentUser(guestUser);
-      setActiveView('website');
-      userOpenedSignInRef.current = true;
-      setIsSignInOpen(true);
-      return;
+      const bindingSnap = readTabSessionBinding();
+      const bindingEmail = String(bindingSnap?.email || '').trim().toLowerCase();
+      const activeEmail = String(currentUser.email || '').trim().toLowerCase();
+      if (bindingEmail && activeEmail && bindingEmail === activeEmail) {
+        setActiveOwnerUid(userId);
+        syncManager.setActiveOwnerUid(userId);
+        writeRoleSessionState(currentUser, undefined, activeView);
+      } else {
+        logAuthBounce('owner_mismatch', {
+          source: 'hydration_effect',
+          role,
+          userId,
+          email: currentUser.email,
+          bindingUid: bindingSnap?.userId,
+          bindingEmail,
+        });
+        hydratedOwnerUidRef.current = '';
+        void import('./firebase').then((m) => m.unsubscribeAllActiveListeners()).catch(() => {});
+        syncManager.resetCachesForSessionChange();
+        wipeUserScopedSessionState({
+          userId: currentUser.id,
+          role,
+          email: currentUser.email,
+          clearPrivateCollections: true,
+        });
+        resetInMemoryPortalStores();
+        const guestUser: CurrentUser = {
+          id: 'guest',
+          role: 'guest',
+          name: 'Guest Visitor',
+          email: '',
+        };
+        currentUserRef.current = guestUser;
+        setCurrentUser(guestUser);
+        setActiveView('website');
+        userOpenedSignInRef.current = true;
+        setIsSignInOpen(true);
+        return;
+      }
     }
 
     setActiveOwnerUid(userId);
@@ -2894,20 +3179,258 @@ export default function App() {
     syncManager.setDashboardContext(activeView, initialDesk);
     setIsSyncingLive(true);
 
-    const fetchPromise = syncManager.pullUnifiedStateFromServer(true);
-    const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 8000));
+    // Wait for pending login session token registration before pulling authenticated state
+    const waitForSessionAndPull = async () => {
+      if (pendingSessionSyncRef.current) {
+        await Promise.race([
+          pendingSessionSyncRef.current.catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      }
+      return syncManager.pullUnifiedStateFromServer(true, { skipSince: true });
+    };
 
-    Promise.allSettled([fetchPromise, timeoutPromise]).then(() => {
+    const fetchPromise = waitForSessionAndPull();
+    const timeoutPromise = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8000));
+
+    Promise.race([fetchPromise, timeoutPromise]).then((pulledOk) => {
       if (authEpochRef.current !== runEpoch || isSigningOutRef.current) return;
       if (normalizeOwnerUid(currentUserRef.current.id) !== userId) return;
-      hydratedOwnerUidRef.current = userId;
-      setHasHydratedServerState(true);
+      if (pulledOk) {
+        hydratedOwnerUidRef.current = userId;
+        setHasHydratedServerState(true);
+      }
       setIsSyncingLive(false);
       if (typeof performance !== 'undefined' && performance.now) {
         console.debug('performance.now firstData:', performance.now());
       }
     });
-  }, [currentUser.role, currentUser.id, language, resetInMemoryPortalStores]);
+  }, [currentUser.role, currentUser.id, language, resetInMemoryPortalStores, logAuthBounce]);
+
+  // Coordinated Tutor Profile Resolution Gate: holds UI in booting/loading skeleton until Firebase Auth + session sync + active tutor record resolve
+  useEffect(() => {
+    if (currentUser.role !== 'tutor') {
+      setTutorProfileStatus('idle');
+      setTutorFetchError(null);
+      return;
+    }
+
+    if (!firebaseAuthResolved) {
+      setTutorProfileStatus((prev) => (prev === 'booting' ? 'booting' : 'loading'));
+      setTutorFetchError(null);
+      return;
+    }
+
+    setTutorProfileStatus((prev) => (prev === 'booting' ? 'booting' : 'loading'));
+    setTutorFetchError(null);
+
+    let isCancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const runEpoch = authEpochRef.current;
+
+    const resolveTutor = async () => {
+      try {
+        timerId = setTimeout(() => {
+          if (!isCancelled) {
+            logAuthBounce('tutor_resolve_timeout', {
+              role: 'tutor',
+              userId: currentUserRef.current.id,
+              email: currentUserRef.current.email,
+            });
+            setTutorProfileStatus('error');
+            setTutorFetchError('Profile resolution timed out (10s). Please check connection and retry.');
+          }
+        }, 10000);
+
+        if (pendingSessionSyncRef.current) {
+          await Promise.race([
+            pendingSessionSyncRef.current.catch(() => {}),
+            new Promise((resolve) => setTimeout(resolve, 2500)),
+          ]);
+        }
+        if (isCancelled || authEpochRef.current !== runEpoch || isSigningOutRef.current) return;
+
+        const pulledOk = await syncManager.pullUnifiedStateFromServer(true, { skipSince: true });
+        if (isCancelled || authEpochRef.current !== runEpoch || isSigningOutRef.current) return;
+
+        const activeUser = currentUserRef.current;
+        if (activeUser.role !== 'tutor') return;
+
+        // Synchronously read freshly pulled tutor collections from safeStorage so React state is in sync before flipping status to 'resolved'
+        const deletedMap = getPersistedDeletedIds();
+        const stripDeletedLocal = (arr: any[]) =>
+          arr.filter((item: any) => item && !isRecordDeletedByMap(item, deletedMap));
+
+        let syncedTutors: TutorProfile[] = tutors;
+        let syncedRegs: TutorRegistration21[] = tutorRegistrations;
+        try {
+          const rawT = safeStorage.getItem('ador_tutors');
+          if (rawT) {
+            const parsedT = JSON.parse(rawT);
+            if (Array.isArray(parsedT)) {
+              syncedTutors = enforceSequentialIds(stripDeletedLocal(parsedT), 'AT').records;
+              setTutors((prev) => (areEntityArraysEqual(prev, syncedTutors) ? prev : syncedTutors));
+            }
+          }
+        } catch {}
+        try {
+          const rawR = safeStorage.getItem('ador_tutor_registrations');
+          if (rawR) {
+            const parsedR = JSON.parse(rawR);
+            if (Array.isArray(parsedR)) {
+              syncedRegs = enforceSequentialIds(stripDeletedLocal(parsedR), 'AT').records;
+              setTutorRegistrations((prev) => (areEntityArraysEqual(prev, syncedRegs) ? prev : syncedRegs));
+            }
+          }
+        } catch {}
+
+        const cleanEmail = String(activeUser.email || '').trim().toLowerCase();
+        const fbUid = String((activeUser as any).firebaseUid || '').trim();
+        const pendingTutorRegs = getStoredRegistrations().filter(
+          (r: any) =>
+            r &&
+            (r.role === 'tutor' || r.fullName) &&
+            !isSoftDeletedOrArchivedRecord(r) &&
+            !isRecordDeletedByMap(r, deletedMap)
+        );
+        const resolvedTutor = findEntityByEmailOrSafeId(syncedTutors, activeUser.id, cleanEmail, fbUid);
+        const resolvedReg =
+          findEntityByEmailOrSafeId(syncedRegs, activeUser.id, cleanEmail, fbUid) ||
+          findEntityByEmailOrSafeId(pendingTutorRegs, activeUser.id, cleanEmail, fbUid);
+
+        if (!resolvedTutor && !resolvedReg) {
+          logAuthBounce('missing_profile', {
+            role: 'tutor',
+            userId: activeUser.id,
+            email: cleanEmail,
+            firebaseUid: fbUid,
+            pulledOk,
+            tutorsCount: syncedTutors.length,
+            regsCount: syncedRegs.length,
+          });
+          if (!pulledOk) {
+            if (!activeUser.profileStatus) {
+              setTutorProfileStatus('error');
+              setTutorFetchError('Could not load your tutor profile from server. Please check connection and retry.');
+              return;
+            }
+            // Keep authenticated pending or approved tutor on their resolved status without flipping server-hydration gate on empty data
+            setIsSyncingLive(false);
+            setTutorProfileStatus('resolved');
+            return;
+          }
+        }
+
+        const canonicalTutorId = resolvedTutor?.id || resolvedReg?.id || activeUser.id;
+        const resolvedUid = normalizeOwnerUid(canonicalTutorId);
+        if (resolvedTutor || resolvedReg) {
+          const primaryRec: any = resolvedTutor || resolvedReg;
+          const secondaryRec: any = resolvedTutor ? resolvedReg : undefined;
+          const recDeclined =
+            primaryRec?.profileStatus === 'DECLINED' ||
+            primaryRec?.accreditationStatus === 'declined' ||
+            primaryRec?.status === 'declined' ||
+            primaryRec?.membershipStatus === 'declined';
+          const recFeeVerified =
+            !recDeclined &&
+            (primaryRec?.membership500Status === 'VERIFIED' ||
+              primaryRec?.membershipStatus === 'verified' ||
+              secondaryRec?.membership500Status === 'VERIFIED' ||
+              secondaryRec?.membershipStatus === 'verified');
+          const recReceiptSubmitted =
+            !recDeclined &&
+            !recFeeVerified &&
+            (primaryRec?.membership500Status === 'RECEIPT_SUBMITTED' ||
+              primaryRec?.membershipStatus === 'pending_verification' ||
+              secondaryRec?.membership500Status === 'RECEIPT_SUBMITTED' ||
+              secondaryRec?.membershipStatus === 'pending_verification');
+          const recApproved =
+            !recDeclined &&
+            (recFeeVerified ||
+              resolvedTutor?.profileStatus === 'PROFILE_APPROVED' ||
+              resolvedTutor?.accreditationStatus === 'approved' ||
+              (resolvedTutor as any)?.status === 'approved' ||
+              resolvedReg?.profileStatus === 'PROFILE_APPROVED' ||
+              resolvedReg?.accreditationStatus === 'approved' ||
+              resolvedReg?.status === 'approved');
+          if (!recApproved) {
+            logAuthBounce('status_not_approved', {
+              role: 'tutor',
+              userId: canonicalTutorId,
+              email: cleanEmail,
+              profileStatus: primaryRec?.profileStatus,
+              accreditationStatus: primaryRec?.accreditationStatus,
+              status: primaryRec?.status,
+            });
+          }
+          const nextProfileStatus = recDeclined
+            ? ('DECLINED' as const)
+            : recApproved
+            ? ('PROFILE_APPROVED' as const)
+            : ('PENDING_VERIFICATION' as const);
+          const nextMembership500Status = recDeclined
+            ? ('DECLINED' as const)
+            : recFeeVerified
+            ? ('VERIFIED' as const)
+            : recReceiptSubmitted
+            ? ('RECEIPT_SUBMITTED' as const)
+            : ('UNPAID' as const);
+          if (resolvedUid) {
+            prevAuthUidRef.current = resolvedUid;
+            hydratedOwnerUidRef.current = resolvedUid;
+            setActiveOwnerUid(resolvedUid);
+            syncManager.setActiveOwnerUid(resolvedUid);
+            writeRoleSessionState({ ...activeUser, id: canonicalTutorId }, undefined, 'tutor');
+          }
+          setCurrentUser((prev) => {
+            if (prev.role !== 'tutor') return prev;
+            if (
+              prev.id === canonicalTutorId &&
+              prev.profileStatus === nextProfileStatus &&
+              prev.membership500Status === nextMembership500Status &&
+              Boolean(prev.isVerified) === recFeeVerified
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              id: canonicalTutorId,
+              profileStatus: nextProfileStatus,
+              membership500Status: nextMembership500Status,
+              isVerified: recFeeVerified,
+            };
+          });
+        } else if (resolvedUid && pulledOk) {
+          hydratedOwnerUidRef.current = resolvedUid;
+        }
+        if (pulledOk || resolvedTutor || resolvedReg) {
+          setHasHydratedServerState(true);
+        }
+        setIsSyncingLive(false);
+        setTutorProfileStatus('resolved');
+      } catch (err: any) {
+        if (!isCancelled) {
+          logAuthBounce('tutor_resolve_error', {
+            role: 'tutor',
+            userId: currentUserRef.current.id,
+            email: currentUserRef.current.email,
+            message: err?.message,
+          });
+          setTutorProfileStatus('error');
+          setTutorFetchError(err?.message || 'Failed to resolve tutor profile.');
+        }
+      } finally {
+        if (timerId !== null) clearTimeout(timerId);
+      }
+    };
+
+    void resolveTutor();
+
+    return () => {
+      isCancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
+    };
+  }, [currentUser.role, currentUser.email, firebaseAuthResolved, tutorRetryNonce, logAuthBounce]);
 
   // Persist UID-scoped dashboard snapshot strictly after verified hydration for the matching ownerUid
   useEffect(() => {
@@ -3010,6 +3533,7 @@ export default function App() {
 
   // Immediately revoke & block deleted/expired parent or tutor sessions across reloads, polls, and deletes
   const enforceExpiredAccountBlock = (role: 'parent' | 'tutor', email?: string, userId?: string) => {
+    logAuthBounce('account_deleted', { role, email, userId });
     const cleanEmail = String(email || '').trim().toLowerCase();
     const cleanUserId = String(userId || '').trim();
     const notice: ExpiredAccountNotice = { role, email: cleanEmail || undefined, at: Date.now() };
@@ -3055,6 +3579,7 @@ export default function App() {
 
   // Non-destructive reset when a session token is superseded/mismatched (preserves account & credentials)
   const resetSessionWithoutAccountDeletion = (role: 'parent' | 'tutor' | 'admin', email?: string, userId?: string) => {
+    logAuthBounce('session_reset', { role, email, userId });
     const cleanEmail = String(email || '').trim().toLowerCase();
     const cleanUserId = String(userId || '').trim();
     isSigningOutRef.current = true;
@@ -3114,10 +3639,39 @@ export default function App() {
   // Re-validate open Parent/Tutor/Admin tab immediately against server session on focus or visibilitychange
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const onConnectionStatus = (event: Event) => {
+      const detail = (event as CustomEvent<{ status?: string; reason?: string }>).detail;
+      if (!detail) return;
+      if (detail.status === 'healthy') {
+        setSyncConnectionNotice(null);
+        setIsRetryingSync(false);
+      } else if (detail.status === 'circuit_open' && currentUserRef.current.role !== 'guest') {
+        setSyncConnectionNotice({
+          status: 'circuit_open',
+          reason: detail.reason || '',
+        });
+        setIsRetryingSync(false);
+      }
+    };
+    window.addEventListener('ador_sync_connection_status', onConnectionStatus);
+    return () => {
+      window.removeEventListener('ador_sync_connection_status', onConnectionStatus);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
     if (currentUser.role !== 'parent' && currentUser.role !== 'tutor' && currentUser.role !== 'admin') return;
     let lastCheck = 0;
     const revalidate = () => {
-      if (document.visibilityState === 'hidden' || isSigningOutRef.current) return;
+      if (
+        document.hidden ||
+        document.visibilityState === 'hidden' ||
+        isSigningOutRef.current ||
+        syncManager.isCircuitBreakerOpen()
+      ) {
+        return;
+      }
       const now = Date.now();
       if (now - Number((window as any).__adorLastSignInPullAt || 0) < 2500) return;
       if (now - lastCheck < 4000) return;
@@ -3128,7 +3682,7 @@ export default function App() {
         .revalidateActiveSession(currentUser.role, currentUser.id, currentUser.email)
         .then((ok) => {
           if (authEpochRef.current !== reqEpoch) return false;
-          if (ok && !isSigningOutRef.current && !syncManager.isMutationActive()) {
+          if (ok && !isSigningOutRef.current && !syncManager.isMutationActive() && !document.hidden) {
             return syncManager.pullUnifiedStateFromServer(true, { skipSince: true });
           }
           return false;
@@ -3146,6 +3700,8 @@ export default function App() {
   useEffect(() => {
     if (!hasHydratedServerState) return;
     if (currentUser.role !== 'parent' && currentUser.role !== 'tutor') return;
+    if (hydratedOwnerUidRef.current !== normalizeOwnerUid(currentUser.id)) return;
+    if (currentUser.role === 'tutor' && tutorProfileStatus !== 'resolved') return;
     if (
       isUserAccountDeletedOrExpired(
         currentUser,
@@ -3155,9 +3711,15 @@ export default function App() {
         getPersistedDeletedIds()
       )
     ) {
+      logAuthBounce('account_deleted', {
+        source: 'isUserAccountDeletedOrExpired_effect',
+        role: currentUser.role,
+        userId: currentUser.id,
+        email: currentUser.email,
+      });
       enforceExpiredAccountBlock(currentUser.role, currentUser.email, currentUser.id);
     }
-  }, [hasHydratedServerState, currentUser, parentRegistrations, tutors, tutorRegistrations]);
+  }, [hasHydratedServerState, tutorProfileStatus, currentUser, parentRegistrations, tutors, tutorRegistrations, logAuthBounce]);
 
   useEffect(() => {
     persistAndBroadcast('ador_subadmins', subAdmins);
@@ -3461,7 +4023,7 @@ export default function App() {
               const nextProfileStatus =
                 matched.profileStatus === 'DECLINED' || matched.accreditationStatus === 'declined'
                   ? ('DECLINED' as const)
-                  : matched.profileStatus === 'PROFILE_APPROVED' || matched.accreditationStatus === 'approved' || matched.membershipStatus === 'verified'
+                  : matched.profileStatus === 'PROFILE_APPROVED' || matched.accreditationStatus === 'approved' || matched.status === 'approved' || matched.membershipStatus === 'verified'
                   ? ('PROFILE_APPROVED' as const)
                   : ('PENDING_VERIFICATION' as const);
               const nextMembership500Status =
@@ -3533,6 +4095,10 @@ export default function App() {
         } else if (key === 'ador_educational_blog_posts') {
           const cleanPosts = stripDeleted(value);
           setEducationalBlogPosts(prev => areEntityArraysEqual(prev, cleanPosts) ? prev : cleanPosts);
+        } else if (key === 'ador_pricing_packages') {
+          const normalizedCatalog = normalizePricingCatalog(value);
+          const nextCatalogList = [normalizedCatalog];
+          setPricingPackages(prev => areEntityArraysEqual(prev, nextCatalogList) ? prev : nextCatalogList);
         } else if (
           key === 'ador_parent_tutoring_requests' ||
           key === 'ador_daily_attendance_logs' ||
@@ -3646,6 +4212,12 @@ export default function App() {
               const cleaned = cleanList(parsed);
               setEducationalBlogPosts(prev => (areEntityArraysEqual(prev, cleaned) ? prev : cleaned));
             }
+          }
+          const savedPricingPackages = safeStorage.getItem('ador_pricing_packages');
+          if (savedPricingPackages) {
+            const parsed = JSON.parse(savedPricingPackages);
+            const normalized = [normalizePricingCatalog(parsed)];
+            setPricingPackages(prev => (areEntityArraysEqual(prev, normalized) ? prev : normalized));
           }
         } catch {
           // Ignore storage read errors
@@ -4315,52 +4887,157 @@ export default function App() {
     const emailKey = (user.email || '').trim().toLowerCase();
     clearExpiredNotice();
     if (finalizedUser.role === 'tutor') {
-      let match = findEntityByEmailOrSafeId(tutors, user.id, emailKey);
-      let regMatch = findEntityByEmailOrSafeId(tutorRegistrations, user.id, emailKey);
+      const signedInFbUid = String((user as any).firebaseUid || '').trim();
+      let match = findEntityByEmailOrSafeId(tutors, user.id, emailKey, signedInFbUid);
+      let regMatch = findEntityByEmailOrSafeId(tutorRegistrations, user.id, emailKey, signedInFbUid);
       if (!match || !regMatch) {
         try {
           if (!match) {
             const rawTutors = safeStorage.getItem('ador_tutors');
             if (rawTutors) {
-              match = findEntityByEmailOrSafeId(JSON.parse(rawTutors), user.id, emailKey);
+              match = findEntityByEmailOrSafeId(JSON.parse(rawTutors), user.id, emailKey, signedInFbUid);
             }
           }
           if (!regMatch) {
             const rawRegs = safeStorage.getItem('ador_tutor_registrations');
             if (rawRegs) {
-              regMatch = findEntityByEmailOrSafeId(JSON.parse(rawRegs), user.id, emailKey);
+              regMatch = findEntityByEmailOrSafeId(JSON.parse(rawRegs), user.id, emailKey, signedInFbUid);
             }
+          }
+          if (!regMatch) {
+            const pendingTutorRegs = getStoredRegistrations().filter((r: any) => Boolean(r && (r.role === 'tutor' || r.fullName)));
+            regMatch = findEntityByEmailOrSafeId(pendingTutorRegs, user.id, emailKey, signedInFbUid);
           }
         } catch {}
       }
       const resolvedTutorId = regMatch?.id || match?.id || user.id || buildEmailBoundTutorId(emailKey, [...tutors, ...tutorRegistrations]);
+      const resolvedFbUid =
+        signedInFbUid ||
+        String((match as any)?.firebaseUid || (match as any)?.authUid || (regMatch as any)?.firebaseUid || '').trim();
       finalizedUser.id = resolvedTutorId;
       finalizedUser.email = emailKey || user.email;
+      if (resolvedFbUid) {
+        finalizedUser.firebaseUid = resolvedFbUid;
+      }
+
+      // Safely bind/migrate firebaseUid onto matched active tutor & registration records (preserving adapted display ID)
+      if (resolvedFbUid && (match || regMatch)) {
+        const staleOldUids = Array.from(
+          new Set(
+            [
+              (match as any)?.firebaseUid,
+              (match as any)?.authUid,
+              (regMatch as any)?.firebaseUid,
+              (regMatch as any)?.authUid,
+            ]
+              .map((v) => String(v || '').trim())
+              .filter((v) => v && v !== resolvedFbUid)
+          )
+        );
+        if (staleOldUids.length > 0) {
+          clearStaleUidCredentialsAndFlags(staleOldUids);
+        }
+        clearPersistedDeletedAccounts([
+          ...(emailKey ? [emailKey] : []),
+          resolvedFbUid,
+          `uid:${resolvedFbUid}`,
+          ...staleOldUids,
+        ]);
+        removePersistedDeletedIds([
+          ...(emailKey ? [emailKey] : []),
+          resolvedFbUid,
+          `uid:${resolvedFbUid}`,
+          ...staleOldUids,
+        ]);
+
+        const needTutorUidBind = Boolean(match && String((match as any).firebaseUid || '').trim() !== resolvedFbUid);
+        const needRegUidBind = Boolean(regMatch && String((regMatch as any).firebaseUid || '').trim() !== resolvedFbUid);
+        if (needTutorUidBind || needRegUidBind) {
+          const migrateTs = Date.now();
+          let migratedTutor: TutorProfile | null = null;
+          let migratedReg: TutorRegistration21 | null = null;
+          if (needTutorUidBind && match) {
+            const nextTutors = tutors.map((t) => {
+              if (t.id !== match!.id) return t;
+              const copy: any = { ...t, firebaseUid: resolvedFbUid, updatedAt: Math.max(Number((t as any).updatedAt || 0), migrateTs) };
+              delete copy.deletedAt;
+              delete copy.isDeleted;
+              delete copy.deleted;
+              delete copy.archived;
+              migratedTutor = copy;
+              return copy;
+            });
+            setTutors(nextTutors);
+            safeStorage.setItem('ador_tutors', JSON.stringify(nextTutors));
+            syncManager.broadcast('ador_tutors', nextTutors, false);
+          }
+          if (needRegUidBind && regMatch) {
+            const nextRegs = tutorRegistrations.map((r) => {
+              if (r.id !== regMatch!.id) return r;
+              const copy: any = { ...r, firebaseUid: resolvedFbUid, updatedAt: Math.max(Number((r as any).updatedAt || 0), migrateTs) };
+              delete copy.deletedAt;
+              delete copy.isDeleted;
+              delete copy.deleted;
+              delete copy.archived;
+              migratedReg = copy;
+              return copy;
+            });
+            setTutorRegistrations(nextRegs);
+            safeStorage.setItem('ador_tutor_registrations', JSON.stringify(nextRegs));
+            syncManager.broadcast('ador_tutor_registrations', nextRegs, false);
+          }
+          if (migratedTutor || migratedReg) {
+            syncManager
+              .commitStateMutationToServer({
+                ...(migratedTutor ? { tutors: [migratedTutor] } : {}),
+                ...(migratedReg ? { tutorRegistrations: [migratedReg] } : {}),
+              })
+              .catch(() => {});
+          }
+        }
+      }
+
       if (match || regMatch) {
+        const isDeclined =
+          match?.profileStatus === 'DECLINED' ||
+          match?.accreditationStatus === 'declined' ||
+          (regMatch as any)?.profileStatus === 'DECLINED' ||
+          (regMatch as any)?.accreditationStatus === 'declined' ||
+          regMatch?.status === 'declined' ||
+          regMatch?.status === 'rejected';
         const isFeeVerified =
-          match?.membership500Status === 'VERIFIED' ||
-          match?.membershipStatus === 'verified' ||
-          regMatch?.membership500Status === 'VERIFIED' ||
-          (regMatch as any)?.membershipStatus === 'verified';
+          !isDeclined &&
+          (match?.membership500Status === 'VERIFIED' ||
+            match?.membershipStatus === 'verified' ||
+            regMatch?.membership500Status === 'VERIFIED' ||
+            (regMatch as any)?.membershipStatus === 'verified');
         const isReceiptSubmitted =
+          !isDeclined &&
           !isFeeVerified &&
           (match?.membership500Status === 'RECEIPT_SUBMITTED' ||
             match?.membershipStatus === 'pending_verification' ||
             regMatch?.membership500Status === 'RECEIPT_SUBMITTED' ||
             (regMatch as any)?.membershipStatus === 'pending_verification');
         const isProfileApproved =
-          isFeeVerified ||
-          isReceiptSubmitted ||
-          match?.profileStatus === 'PROFILE_APPROVED' ||
-          match?.accreditationStatus === 'approved' ||
-          regMatch?.profileStatus === 'PROFILE_APPROVED' ||
-          regMatch?.accreditationStatus === 'approved' ||
-          regMatch?.status === 'approved' ||
-          user.profileStatus === 'PROFILE_APPROVED' ||
-          user.status === 'approved' ||
-          user.isVerified;
-        finalizedUser.profileStatus = isProfileApproved ? 'PROFILE_APPROVED' : ((match || regMatch) ? 'PENDING_VERIFICATION' : (user.profileStatus || 'PROFILE_APPROVED'));
-        finalizedUser.membership500Status = isFeeVerified
+          !isDeclined &&
+          (isFeeVerified ||
+            isReceiptSubmitted ||
+            match?.profileStatus === 'PROFILE_APPROVED' ||
+            match?.accreditationStatus === 'approved' ||
+            regMatch?.profileStatus === 'PROFILE_APPROVED' ||
+            regMatch?.accreditationStatus === 'approved' ||
+            regMatch?.status === 'approved' ||
+            user.profileStatus === 'PROFILE_APPROVED' ||
+            user.status === 'approved' ||
+            user.isVerified);
+        finalizedUser.profileStatus = isDeclined
+          ? 'DECLINED'
+          : isProfileApproved
+          ? 'PROFILE_APPROVED'
+          : ((match || regMatch) ? 'PENDING_VERIFICATION' : (user.profileStatus || 'PROFILE_APPROVED'));
+        finalizedUser.membership500Status = isDeclined
+          ? 'DECLINED'
+          : isFeeVerified
           ? 'VERIFIED'
           : isReceiptSubmitted
           ? 'RECEIPT_SUBMITTED'
@@ -4422,10 +5099,12 @@ export default function App() {
     }
     const prevUserBeforeSignIn = currentUserRef.current;
     const prevUid = prevAuthUidRef.current || (prevUserBeforeSignIn.role !== 'guest' ? normalizeOwnerUid(prevUserBeforeSignIn.id) : '');
+    const prevEmail = String(prevUserBeforeSignIn.email || '').trim().toLowerCase();
     const nextUid = normalizeOwnerUid(finalizedUser.id);
-    if (prevUid && prevUid !== nextUid) {
+    if ((prevUid && prevUid !== nextUid) || (prevEmail && emailKey && prevEmail !== emailKey) || prevUserBeforeSignIn.role === 'guest') {
       void import('./firebase').then((m) => m.unsubscribeAllActiveListeners()).catch(() => {});
       syncManager.resetCachesForSessionChange();
+      clearAllRoleSessionTokens();
       wipeUserScopedSessionState({
         userId: prevUserBeforeSignIn.id,
         role: prevUserBeforeSignIn.role !== 'guest' ? prevUserBeforeSignIn.role : undefined,
@@ -4435,8 +5114,17 @@ export default function App() {
       resetInMemoryPortalStores();
     } else {
       syncManager.resetCachesForSessionChange();
+      clearAllRoleSessionTokens();
     }
     hydratedOwnerUidRef.current = '';
+    setHasHydratedServerState(false);
+    if (finalizedUser.role === 'tutor') {
+      setTutorProfileStatus('booting');
+      setTutorFetchError(null);
+    } else {
+      setTutorProfileStatus('idle');
+      setTutorFetchError(null);
+    }
     prevAuthUidRef.current = nextUid;
     setActiveOwnerUid(nextUid);
     syncManager.setActiveOwnerUid(nextUid);
@@ -4454,6 +5142,7 @@ export default function App() {
     const sessionSyncPromise = syncSessionToServer(finalizedUser, finalizedUser.role, {
       explicitToken: freshToken,
     }).catch(() => {});
+    pendingSessionSyncRef.current = sessionSyncPromise;
 
     // Immediately upon login, verify the user's role & honor any pending deep-linked dashboard + desk
     const pendingRoute = pendingDeepRouteRef.current;
@@ -4516,13 +5205,6 @@ export default function App() {
       pushDeepLinkState({ dashboard: 'tutor', desk: targetSlug }, shouldReplaceHistory);
       setCurrentUser(finalizedUser);
       setActiveView('tutor');
-      scheduleAfterFirstPaint(() => {
-        void (async () => {
-          await sessionSyncPromise;
-          if (authEpochRef.current !== signInEpoch || isSigningOutRef.current) return;
-          await syncManager.pullUnifiedStateFromServer(true, { skipSince: true });
-        })();
-      });
       if (requestedDeskSlug) {
         scrollToDashboardDesk(targetSlug, { highlight: true, maxWaitMs: 3500 });
       }
@@ -4574,6 +5256,7 @@ export default function App() {
       .catch(() => {});
     syncManager.resetCachesForSessionChange();
     clearRoleSessionState(prevUser.role);
+    clearAllRoleSessionTokens();
     clearSessionOnServer(prevUser.role, prevUser.id, prevUser.email).catch(() => {});
     try {
       window.sessionStorage?.removeItem('ador_session_authenticated');
@@ -4710,6 +5393,17 @@ export default function App() {
       call: Boolean(data.call),
       hourlySubscriptionTier: data.hourlySubscriptionTier || '',
       yearlyPlanCommitment: data.yearlyPlanCommitment || '',
+      selectedPackageTier: data.selectedPackageTier || 'standard',
+      selectedServiceCategory: data.selectedServiceCategory || 'educational_tutoring',
+      selectedCurriculumTrack: data.selectedCurriculumTrack || 'ethiopian_national',
+      selectedPricingLevelId: data.selectedPricingLevelId || '',
+      selectedPricingLevelLabel: data.selectedPricingLevelLabel || '',
+      quotedRateEtb: typeof data.quotedRateEtb === 'number' ? data.quotedRateEtb : 0,
+      pricingBillingUnit: data.pricingBillingUnit || '',
+      packageBillingUnitConfirmed: Boolean(data.packageBillingUnitConfirmed),
+      packagePaymentRouting: data.packagePaymentRouting || '',
+      packageReplacementGuarantee: data.packageReplacementGuarantee || '',
+      packageSnapshotVersion: data.packageSnapshotVersion || pricingCatalog.version,
       startDate: data.startDate || data.preferredStartDate || '',
       notes: data.additionalNotes || '',
       status: 'PENDING_VERIFICATION',
@@ -5375,9 +6069,30 @@ export default function App() {
     const collectionName = parentRegistrations.some(p => matchedIds.has(p.id)) ? 'parents' : 'payments';
     const extraKeys = targetEmail ? [targetEmail, ...relatedIds] : relatedIds;
     const prevRawReqs = safeStorage.getItem('ador_parent_tutoring_requests');
+    const delTimestamp = Date.now();
+
+    // Bind deleted sequential ID tombstones explicitly to the deleted parent's email so future slot reuse never collides
+    const deletedParentEntries: Record<string, DeletedAccountEntry> = {};
+    if (targetEmail) {
+      deletedParentEntries[targetEmail] = { role: 'parent', email: targetEmail, id: parentOrPaymentId, deletedAt: delTimestamp };
+    }
+    relatedIds.forEach(rid => {
+      const cleanRid = String(rid || '').trim().toLowerCase();
+      if (cleanRid) {
+        deletedParentEntries[`id:${cleanRid}`] = {
+          role: 'parent',
+          email: targetEmail || undefined,
+          id: rid,
+          deletedAt: delTimestamp,
+        };
+      }
+    });
+    if (Object.keys(deletedParentEntries).length > 0) {
+      recordPersistedDeletedAccounts(deletedParentEntries);
+    }
 
     // Phase 1 (0ms): Immediately tombstone IDs, remove from React state & lightweight cache, show instant #004AAD toast
-    syncManager.markDeletedIds(relatedIds, Date.now());
+    syncManager.markDeletedIds(relatedIds, delTimestamp);
     purgeDeletedRecordFromStorage(parentOrPaymentId, extraKeys);
     matchedIds.forEach(id => removeStoredRegistration(id));
 
@@ -5485,12 +6200,69 @@ export default function App() {
         }
       }
     }
-    const extraKeys = Array.from(new Set([...(targetEmail ? [targetEmail] : []), ...relatedIds, ...docHashes]));
+    const targetFbUids = Array.from(
+      new Set(
+        [
+          (targetTutor as any)?.firebaseUid,
+          (targetTutor as any)?.authUid,
+          ...tutors
+            .filter((t) => matchedIds.has(t.id) || (targetEmail && String(t.email || '').trim().toLowerCase() === targetEmail))
+            .flatMap((t: any) => [t?.firebaseUid, t?.authUid]),
+          ...tutorRegistrations
+            .filter((r) => matchedIds.has(r.id) || (targetEmail && String(r.email || '').trim().toLowerCase() === targetEmail))
+            .flatMap((r: any) => [r?.firebaseUid, r?.authUid]),
+        ]
+          .map((u) => String(u || '').trim())
+          .filter(Boolean)
+      )
+    );
+    const extraKeys = Array.from(new Set([...(targetEmail ? [targetEmail] : []), ...relatedIds, ...targetFbUids, ...docHashes]));
+    const delTimestamp = Date.now();
+
+    // Explicitly bind sequential ID tombstones in ador_deleted_accounts to the deleted user's email & firebaseUid
+    // so an active tutor assigned this reused/adapted slot ID (e.g. AT001) never collides with the deleted account.
+    const deletedTutorEntries: Record<string, DeletedAccountEntry> = {};
+    if (targetEmail) {
+      deletedTutorEntries[targetEmail] = {
+        role: 'tutor',
+        email: targetEmail,
+        id: tutorId,
+        firebaseUid: targetFbUids[0] || undefined,
+        deletedAt: delTimestamp,
+      };
+    }
+    targetFbUids.forEach((uid) => {
+      deletedTutorEntries[`uid:${uid.toLowerCase()}`] = {
+        role: 'tutor',
+        email: targetEmail || undefined,
+        id: tutorId,
+        firebaseUid: uid,
+        deletedAt: delTimestamp,
+      };
+    });
+    relatedIds.forEach((rid) => {
+      const cleanRid = String(rid || '').trim().toLowerCase();
+      if (cleanRid) {
+        deletedTutorEntries[`id:${cleanRid}`] = {
+          role: 'tutor',
+          email: targetEmail || undefined,
+          id: rid,
+          firebaseUid: targetFbUids[0] || undefined,
+          deletedAt: delTimestamp,
+        };
+      }
+    });
+    if (Object.keys(deletedTutorEntries).length > 0) {
+      recordPersistedDeletedAccounts(deletedTutorEntries);
+    }
+    if (targetFbUids.length > 0) {
+      clearStaleUidCredentialsAndFlags(targetFbUids);
+    }
 
     // Phase 1 (0ms): Immediately tombstone IDs, purge vault/hash registry, remove from React state & cache, show instant #004AAD toast
-    syncManager.markDeletedIds(relatedIds, Date.now());
+    syncManager.markDeletedIds([...relatedIds, ...targetFbUids], delTimestamp);
     purgeDeletedRecordFromStorage(tutorId, extraKeys);
-    void purgeEntityFromVault([tutorId, ...relatedIds, ...(targetEmail ? [targetEmail] : []), ...docHashes]);
+    void purgeEntityFromVault([tutorId, ...relatedIds, ...(targetEmail ? [targetEmail] : []), ...targetFbUids, ...docHashes]);
     matchedIds.forEach(id => removeStoredRegistration(id));
 
     const filteredTutors = tutors.filter(
@@ -6005,10 +6777,41 @@ export default function App() {
     setActiveView('tutor');
 
     if (data.email && data.password) {
+      const cleanRegEmail = data.email.trim().toLowerCase();
+      const targetSlotId = finalNewTutor.id || finalStampedReg.id;
       Promise.all([import('firebase/auth'), import('./firebase')])
         .then(([{ createUserWithEmailAndPassword }, { auth }]) =>
-          createUserWithEmailAndPassword(auth, data.email.trim().toLowerCase(), data.password)
+          createUserWithEmailAndPassword(auth, cleanRegEmail, data.password)
         )
+        .then((cred) => {
+          const createdFbUid = String(cred?.user?.uid || '').trim();
+          if (!createdFbUid) return;
+          setTutors((prev) => {
+            const next = prev.map((t) =>
+              t.id === targetSlotId && String(t.email || '').trim().toLowerCase() === cleanRegEmail
+                ? ({ ...t, firebaseUid: createdFbUid } as any)
+                : t
+            );
+            safeStorage.setItem('ador_tutors', JSON.stringify(next));
+            syncManager.broadcast('ador_tutors', next, false);
+            return next;
+          });
+          setTutorRegistrations((prev) => {
+            const next = prev.map((r) =>
+              r.id === targetSlotId && String(r.email || '').trim().toLowerCase() === cleanRegEmail
+                ? ({ ...r, firebaseUid: createdFbUid } as any)
+                : r
+            );
+            safeStorage.setItem('ador_tutor_registrations', JSON.stringify(next));
+            syncManager.broadcast('ador_tutor_registrations', next, false);
+            return next;
+          });
+          setCurrentUser((prev) =>
+            prev.role === 'tutor' && String(prev.email || '').trim().toLowerCase() === cleanRegEmail
+              ? ({ ...prev, firebaseUid: createdFbUid } as any)
+              : prev
+          );
+        })
         .catch(err => {
           if (err?.code !== 'auth/email-already-in-use') {
             console.warn('Firebase tutor registration sync:', err?.code);
@@ -6260,6 +7063,281 @@ export default function App() {
         showToast('error', err?.message || 'Failed to save report decision to the database.', 'Database Save Failed');
       }
     })();
+  };
+
+  // Official Ador Pricing & Packages Handlers (Admin Save/Reset + Parent Switch Request)
+  const handleUpdatePricingCatalog = async (nextCatalog: PricingCatalogConfig): Promise<void> => {
+    const nowTs = Date.now();
+    const prTr = getPricingTranslations(language);
+    const updatedCatalog: PricingCatalogConfig = normalizePricingCatalog({
+      ...nextCatalog,
+      version: Math.max(1, Number(pricingCatalog.version || 1) + 1),
+      updatedAt: nowTs,
+      updatedBy: currentUser.name || currentUser.email || 'Admin',
+    });
+    const nextArr = [updatedCatalog];
+    setPricingPackages(nextArr);
+    persistAndBroadcast('ador_pricing_packages', nextArr);
+    try {
+      await syncManager.commitStateMutationToServer({
+        pricingPackages: nextArr,
+      });
+      showToast('success', prTr.adminSavedToast, prTr.deskTabLabel);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Failed to sync pricing catalog to server.', 'Sync Error');
+    }
+  };
+
+  const handleResetPricingCatalog = async (): Promise<void> => {
+    const nowTs = Date.now();
+    const prTr = getPricingTranslations(language);
+    const defaults: PricingCatalogConfig = {
+      ...createDefaultPricingCatalog(),
+      version: Math.max(1, Number(pricingCatalog.version || 1) + 1),
+      updatedAt: nowTs,
+      updatedBy: currentUser.name || currentUser.email || 'Admin',
+    };
+    const nextArr = [defaults];
+    setPricingPackages(nextArr);
+    persistAndBroadcast('ador_pricing_packages', nextArr);
+    try {
+      await syncManager.commitStateMutationToServer({
+        pricingPackages: nextArr,
+      });
+      showToast('success', prTr.adminResetToast, prTr.deskTabLabel);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Failed to reset pricing catalog on server.', 'Sync Error');
+    }
+  };
+
+  const handleParentSwitchPackage = async (payload: {
+    tier: PricingPackageTierId;
+    category: PricingServiceCategoryId;
+    curriculumTrack: PricingCurriculumTrackId;
+    levelId: string;
+    levelLabel: string;
+    quotedRateEtb: number;
+    billingUnit: string;
+    paymentRouting: string;
+    replacementGuarantee: string;
+    snapshotVersion: number;
+    reason?: string;
+  }): Promise<void> => {
+    const nowTs = Date.now();
+    const prTr = getPricingTranslations(language);
+    const cleanEmail = String(currentUser.email || '').trim().toLowerCase();
+    const matched = parentRegistrations.find((p) => {
+      if (!p) return false;
+      const pEm = String(p.email || '').trim().toLowerCase();
+      if (cleanEmail && pEm) return pEm === cleanEmail;
+      return p.id === currentUser.id;
+    });
+
+    const baseParent: ParentRegistration19 = matched
+      ? { ...matched }
+      : ({
+          id: currentUser.id,
+          parentFullName: currentUser.name,
+          studentFullName: currentUser.name,
+          email: currentUser.email || '',
+          phoneNumber1: currentUser.phone || '',
+          city: 'Addis Ababa',
+          subcity: '',
+          deliveryMode: '',
+          studentGradeLevel: [payload.levelLabel],
+          requestedSubjects: '',
+          tutorProgramSubscription: [],
+          tutorDaysPerWeek: [],
+          tutorPreferredTimeBlock: [],
+          hourlySubscriptionTier: '',
+          yearlyPlanCommitment: '',
+          availableCommunicationTime: [],
+          communicationMethod: [],
+          status: currentUser.isVerified ? 'verified' : 'pending',
+        } as ParentRegistration19);
+
+    const switchReq: ParentPackageSwitchRequest = {
+      id: `pkg-switch-${nowTs}`,
+      requestedTier: payload.tier,
+      requestedCategory: payload.category,
+      requestedCurriculumTrack: payload.curriculumTrack,
+      requestedLevelId: payload.levelId,
+      requestedLevelLabel: payload.levelLabel,
+      quotedRateEtb: payload.quotedRateEtb,
+      billingUnit: payload.billingUnit,
+      paymentRouting: payload.paymentRouting,
+      replacementGuarantee: payload.replacementGuarantee,
+      snapshotVersion: payload.snapshotVersion,
+      previousTier: baseParent.selectedPackageTier,
+      previousCategory: baseParent.selectedServiceCategory,
+      previousCurriculumTrack: baseParent.selectedCurriculumTrack,
+      previousLevelId: baseParent.selectedPricingLevelId,
+      previousLevelLabel: baseParent.selectedPricingLevelLabel,
+      previousRateEtb: baseParent.quotedRateEtb,
+      previousBillingUnit: baseParent.pricingBillingUnit,
+      reason: payload.reason?.trim() || undefined,
+      requestedAt: nowTs,
+      status: 'pending',
+    };
+
+    const updatedParent: ParentRegistration19 = {
+      ...baseParent,
+      packageSwitchRequest: switchReq,
+      updatedAt: nowTs,
+    };
+
+    const nextParents = matched
+      ? parentRegistrations.map((p) => (p.id === matched.id ? updatedParent : p))
+      : [updatedParent, ...parentRegistrations];
+
+    revokeParentPdfBlobUrl(updatedParent.id);
+    setParentRegistrations(nextParents);
+    persistAndBroadcast('ador_parent_registrations', nextParents);
+
+    const switchInquiry: ParentMessageQuery = {
+      id: `inq-pkg-${nowTs}`,
+      sourceRole: 'parent',
+      senderUid: currentUser.id,
+      parentId: updatedParent.id,
+      parentName: updatedParent.parentFullName || currentUser.name,
+      studentName: updatedParent.studentFullName || '',
+      phone: updatedParent.phoneNumber1 || currentUser.phone || '',
+      parentPhone: updatedParent.phoneNumber1 || currentUser.phone || '',
+      email: updatedParent.email || currentUser.email || '',
+      parentEmail: updatedParent.email || currentUser.email || '',
+      subjectOrGrade: `${payload.tier.toUpperCase()} Package (${payload.levelLabel})`,
+      subject: `Package Switch Request: ${payload.tier.toUpperCase()}`,
+      message: `Package switch requested to ${payload.tier.toUpperCase()} (${payload.levelLabel}) at ${payload.quotedRateEtb} ${payload.billingUnit}. Payment routing: ${payload.paymentRouting}.${payload.reason ? ` Note: ${payload.reason}` : ''}`,
+      submittedAt: new Date(nowTs).toISOString(),
+      status: 'new',
+      updatedAt: nowTs,
+    };
+
+    try {
+      const existingInqsRaw = safeStorage.getItem('ador_parent_inquiries');
+      const existingInqs = existingInqsRaw ? JSON.parse(existingInqsRaw) : [];
+      const nextInqs = [switchInquiry, ...(Array.isArray(existingInqs) ? existingInqs : [])];
+      persistAndBroadcast('ador_parent_inquiries', nextInqs);
+    } catch {}
+
+    try {
+      await syncManager.commitStateMutationToServer({
+        parents: [updatedParent],
+        parentRegistrations: [updatedParent],
+        parentInquiries: [switchInquiry],
+      });
+      showToast('success', prTr.switchAppliedSuccess, prTr.deskTabLabel);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Saved locally, waiting for server sync.', 'Sync Notice');
+    }
+  };
+
+  const handleApprovePackageSwitch = async (parentId: string, adminNote?: string): Promise<void> => {
+    const nowTs = Date.now();
+    const pdfSwitchTr = getParentPdfAndSwitchTranslations(language);
+    const targetParent = parentRegistrations.find(
+      (p) => p && (p.id === parentId || p.uid === parentId || p.displayId === parentId)
+    );
+    if (!targetParent || !targetParent.packageSwitchRequest) return;
+
+    const req = targetParent.packageSwitchRequest;
+    const matchedRow = req.requestedLevelId
+      ? pricingCatalog.rateRows.find((r) => r.id === req.requestedLevelId)
+      : undefined;
+    const matchedTier = pricingCatalog.tiers.find((t) => t.id === req.requestedTier);
+
+    const updatedParent: ParentRegistration19 = {
+      ...targetParent,
+      selectedPackageTier: req.requestedTier,
+      selectedServiceCategory:
+        req.requestedCategory || matchedRow?.category || targetParent.selectedServiceCategory,
+      selectedCurriculumTrack:
+        req.requestedCurriculumTrack ||
+        matchedRow?.curriculumTrack ||
+        targetParent.selectedCurriculumTrack,
+      selectedPricingLevelId: req.requestedLevelId,
+      selectedPricingLevelLabel: matchedRow?.levelLabel || req.requestedLevelLabel,
+      quotedRateEtb: req.quotedRateEtb,
+      pricingBillingUnit: req.billingUnit || matchedRow?.unitLabel || 'ETB*',
+      packageBillingUnitConfirmed: pricingCatalog.educationalBillingUnitConfirmed,
+      packagePaymentRouting:
+        req.paymentRouting ||
+        matchedTier?.paymentRoutingLabel ||
+        targetParent.packagePaymentRouting,
+      packageReplacementGuarantee:
+        req.replacementGuarantee ||
+        matchedTier?.replacementGuaranteeNote ||
+        targetParent.packageReplacementGuarantee,
+      packageSnapshotVersion: req.snapshotVersion || pricingCatalog.version,
+      packageSwitchRequest: {
+        ...req,
+        status: 'approved',
+        adminNote: adminNote?.trim() || undefined,
+        reviewedAt: nowTs,
+        reviewedBy: currentUser.name || currentUser.email || 'Admin',
+      },
+      updatedAt: nowTs,
+    };
+
+    const nextParents = parentRegistrations.map((p) =>
+      p.id === targetParent.id ? updatedParent : p
+    );
+
+    revokeParentPdfBlobUrl(targetParent.id);
+    if (targetParent.displayId) revokeParentPdfBlobUrl(targetParent.displayId);
+    setParentRegistrations(nextParents);
+    persistAndBroadcast('ador_parent_registrations', nextParents);
+
+    try {
+      await syncManager.commitStateMutationToServer({
+        parents: [updatedParent],
+        parentRegistrations: [updatedParent],
+      });
+      showToast('success', pdfSwitchTr.packageSummaryUpdatedToast, pdfSwitchTr.deskTabLabel);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Saved locally, waiting for server sync.', 'Sync Error');
+    }
+  };
+
+  const handleDeclinePackageSwitch = async (parentId: string, adminNote?: string): Promise<void> => {
+    const nowTs = Date.now();
+    const pdfSwitchTr = getParentPdfAndSwitchTranslations(language);
+    const targetParent = parentRegistrations.find(
+      (p) => p && (p.id === parentId || p.uid === parentId || p.displayId === parentId)
+    );
+    if (!targetParent || !targetParent.packageSwitchRequest) return;
+
+    const req = targetParent.packageSwitchRequest;
+    const updatedParent: ParentRegistration19 = {
+      ...targetParent,
+      packageSwitchRequest: {
+        ...req,
+        status: 'declined',
+        adminNote: adminNote?.trim() || undefined,
+        reviewedAt: nowTs,
+        reviewedBy: currentUser.name || currentUser.email || 'Admin',
+      },
+      updatedAt: nowTs,
+    };
+
+    const nextParents = parentRegistrations.map((p) =>
+      p.id === targetParent.id ? updatedParent : p
+    );
+
+    revokeParentPdfBlobUrl(targetParent.id);
+    if (targetParent.displayId) revokeParentPdfBlobUrl(targetParent.displayId);
+    setParentRegistrations(nextParents);
+    persistAndBroadcast('ador_parent_registrations', nextParents);
+
+    try {
+      await syncManager.commitStateMutationToServer({
+        parents: [updatedParent],
+        parentRegistrations: [updatedParent],
+      });
+      showToast('success', pdfSwitchTr.packageRequestDeclinedToast, pdfSwitchTr.deskTabLabel);
+    } catch (err: any) {
+      showToast('error', err?.message || 'Saved locally, waiting for server sync.', 'Sync Error');
+    }
   };
 
   // 3. Tutor submits monthly performance report (full fields + PDF persisted atomically to WordPress & MySQL)
@@ -7874,6 +8952,47 @@ export default function App() {
 
       {/* Main Container with Persistent Keyed View Wrappers and Isolated Portal Error Boundaries */}
       <main className="flex-1 max-w-7xl w-full min-w-0 overflow-x-hidden mx-auto px-3 sm:px-6 lg:px-8 pt-6 sm:pt-8 pb-28 sm:pb-32">
+        {syncConnectionNotice && currentUser.role !== 'guest' && activeView !== 'website' && (
+          <div
+            dir={language === 'ar' ? 'rtl' : 'ltr'}
+            role="status"
+            aria-live="polite"
+            className="mb-4 bg-[#FFFFFF] border-2 border-[#004AAD] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-sm"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <AlertCircle className="w-5 h-5 text-[#004AAD] shrink-0" />
+              <p className="text-xs sm:text-sm font-semibold text-[#004AAD] leading-snug">
+                {getAuthTranslations(language).connectionTimedOutRetry}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isRetryingSync}
+                onClick={() => {
+                  setIsRetryingSync(true);
+                  void syncManager
+                    .pullUnifiedStateFromServer(true, { manualRetry: true })
+                    .then((ok) => {
+                      if (ok) setSyncConnectionNotice(null);
+                    })
+                    .finally(() => setIsRetryingSync(false));
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#004AAD] text-[#FFFFFF] text-xs font-bold hover:opacity-90 disabled:opacity-60 transition cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRetryingSync ? 'animate-spin' : ''}`} />
+                <span>{getAuthTranslations(language).retryConnectionBtn || 'Retry'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSyncConnectionNotice(null)}
+                className="px-2.5 py-1.5 rounded-xl bg-[#FFFFFF] border border-[#004AAD] text-[#004AAD] text-xs font-bold hover:bg-[#004AAD]/5 transition cursor-pointer"
+              >
+                {getAuthTranslations(language).dismissNoticeBtn}
+              </button>
+            </div>
+          </div>
+        )}
         <ErrorBoundary
           fallbackMode="inline"
           resetKeys={[activeView, activeGatewayRoute, currentUser.id, currentUser.role]}
@@ -8039,6 +9158,9 @@ export default function App() {
                       }}
                       t={t}
                       language={language}
+                      pricingCatalog={pricingCatalog}
+                      parentRegistrations={parentRegistrations}
+                      onRequestPackageSwitch={handleParentSwitchPackage}
                       onAddPayment={handleAddPayment}
                       onParentDecision={handleParentDecision}
                       onViewReceipt={handleViewReceipt}
@@ -8089,7 +9211,11 @@ export default function App() {
                 resetKeys={[activeView, tutorDeskTab, currentUser.id, language]}
                 onNavigateHome={() => handleSelectView('website')}
               >
-                {tutorProfileStatus === 'loading' || tutorProfileStatus === 'idle' ? (
+                {authStatus === 'loading' ||
+                tutorProfileStatus === 'idle' ||
+                tutorProfileStatus === 'booting' ||
+                tutorProfileStatus === 'loading' ||
+                !hasHydratedServerState ? (
                   <DashboardSkeleton variant="tutor" />
                 ) : tutorProfileStatus === 'error' ? (
                   <div dir={language === 'ar' ? 'rtl' : 'ltr'} className="max-w-lg mx-auto my-12 px-4">
@@ -8104,9 +9230,7 @@ export default function App() {
                         onClick={() => {
                           setTutorProfileStatus('loading');
                           setTutorFetchError(null);
-                          syncManager.pullUnifiedStateFromServer(true).finally(() => {
-                            setTutorProfileStatus('resolved');
-                          });
+                          setTutorRetryNonce((n) => n + 1);
                         }}
                         className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#004AAD] text-white hover:bg-white hover:text-[#004AAD] border-2 border-[#004AAD] text-sm font-black transition-all cursor-pointer shadow-md"
                       >
@@ -8115,7 +9239,8 @@ export default function App() {
                       </button>
                     </div>
                   </div>
-                ) : hasHydratedServerState && isUserAccountDeletedOrExpired(currentUser, parentRegistrations, tutors, tutorRegistrations, getPersistedDeletedIds()) ? (
+                ) : hydratedOwnerUidRef.current === normalizeOwnerUid(currentUser.id) &&
+                  isUserAccountDeletedOrExpired(currentUser, parentRegistrations, tutors, tutorRegistrations, getPersistedDeletedIds()) ? (
                   <div dir={language === 'ar' ? 'rtl' : 'ltr'} className="max-w-lg mx-auto my-12 px-4">
                     <div role="alert" className="rounded-2xl bg-white border-2 border-[#004AAD] p-6 sm:p-8 text-center space-y-4 shadow-sm">
                       <AlertCircle className="w-10 h-10 text-[#004AAD] mx-auto" />
@@ -8155,7 +9280,7 @@ export default function App() {
                       </div>
                     </div>
                   </div>
-                ) : (currentTutorProfile.profileStatus === 'PROFILE_APPROVED' || currentUser.profileStatus === 'PROFILE_APPROVED' || currentUser.status === 'approved' || currentUser.isVerified) ? (
+                ) : (currentTutorProfile.profileStatus === 'PROFILE_APPROVED' || (currentTutorProfile as any).status === 'approved' || currentUser.profileStatus === 'PROFILE_APPROVED' || currentUser.status === 'approved' || currentUser.isVerified) ? (
                   <Suspense fallback={<DashboardSkeleton variant="tutor" />}>
                     <TutorPortal
                       key={`tutor-portal-${currentUser.role}-${currentTutorProfile.id}-${currentUser.email}`}
@@ -8255,8 +9380,9 @@ export default function App() {
                       showToast={showToast}
                       onCheckStatus={() => {
                         syncManager.pullUnifiedStateFromServer(true).finally(() => {
-                          const refreshed = findEntityByEmailOrSafeId(tutors, currentUser.id, currentUser.email);
-                          const reg = findEntityByEmailOrSafeId(tutorRegistrations, currentUser.id, currentUser.email);
+                          const fbUid = String((currentUser as any).firebaseUid || '').trim();
+                          const refreshed = findEntityByEmailOrSafeId(tutors, currentUser.id, currentUser.email, fbUid);
+                          const reg = findEntityByEmailOrSafeId(tutorRegistrations, currentUser.id, currentUser.email, fbUid);
                           const isProfileApproved =
                             (refreshed && (refreshed.profileStatus === 'PROFILE_APPROVED' || refreshed.accreditationStatus === 'approved' || refreshed.membershipStatus === 'verified')) ||
                             (reg && (reg.profileStatus === 'PROFILE_APPROVED' || reg.status === 'approved' || reg.accreditationStatus === 'approved'));
@@ -8343,6 +9469,11 @@ export default function App() {
                   onViewReceipt={handleViewReceipt}
                   onUpdateSubAdmins={handleUpdateSubAdmins}
                   educationalBlogPosts={educationalBlogPosts}
+                  pricingCatalog={pricingCatalog}
+                  onUpdatePricingCatalog={handleUpdatePricingCatalog}
+                  onResetPricingCatalog={handleResetPricingCatalog}
+                  onApprovePackageSwitch={handleApprovePackageSwitch}
+                  onDeclinePackageSwitch={handleDeclinePackageSwitch}
                   onUpdateEducationalBlogPosts={(nextPosts: EducationalBlogPost[]) => {
                     setEducationalBlogPosts(nextPosts);
                     persistAndBroadcast('ador_educational_blog_posts', nextPosts);
@@ -8635,6 +9766,7 @@ export default function App() {
                 onSwitchToSignIn={() => handleOpenRoleSignIn('parent')}
                 onSubmit={handleParentRegistrationSubmit}
                 existingUsers={allExistingUsers}
+                pricingCatalog={pricingCatalog}
                 t={t}
                 language={language}
               />

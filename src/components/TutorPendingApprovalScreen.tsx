@@ -31,7 +31,7 @@ import {
 } from 'lucide-react';
 import { getCachedVaultRecord, normalizeServerUploadUrl, resolveVaultDataUrlAsync } from '../utils/documentVaultDb';
 import { syncManager } from '../utils/syncManager';
-import { safeStorage } from '../utils/safeStorage';
+import { safeStorage, isSoftDeletedOrArchivedRecord, isRecordDeletedByMap, getPersistedDeletedIds } from '../utils/safeStorage';
 import { pickProfilePhotoFromRecord } from '../utils/profilePhoto';
 import { getInterviewTranslations } from '../data/interviewTranslations';
 import {
@@ -127,16 +127,30 @@ export const TutorPendingApprovalScreen: React.FC<TutorPendingApprovalScreenProp
 
   const tutorEmailKey = (tutor?.email || currentUser.email || '').trim().toLowerCase();
   const tutorIdKey = tutor?.id || currentUser.id || '';
+  const tutorFbUidKey = String((tutor as any)?.firebaseUid || (currentUser as any)?.firebaseUid || '').trim();
 
   const matchingReg = useMemo(() => {
-    return (
-      tutorRegistrations.find((r) => {
-        const regEmail = String(r.email || '').trim().toLowerCase();
-        if (tutorEmailKey && regEmail) return regEmail === tutorEmailKey;
-        return Boolean(tutorIdKey && r.id === tutorIdKey);
-      }) || null
+    const deletedMap = getPersistedDeletedIds();
+    const activeRegs = tutorRegistrations.filter(
+      (r) => Boolean(r) && !isSoftDeletedOrArchivedRecord(r) && !isRecordDeletedByMap(r, deletedMap)
     );
-  }, [tutorRegistrations, tutorEmailKey, tutorIdKey]);
+    if (tutorFbUidKey) {
+      const byUid = activeRegs.find((r: any) => {
+        const regUid = String(r?.firebaseUid || r?.authUid || '').trim();
+        if (!regUid || regUid !== tutorFbUidKey) return false;
+        const regEmail = String(r?.email || '').trim().toLowerCase();
+        return !tutorEmailKey || !regEmail || regEmail === tutorEmailKey;
+      });
+      if (byUid) return byUid;
+    }
+    if (tutorEmailKey) {
+      return (
+        activeRegs.find((r) => String(r.email || '').trim().toLowerCase() === tutorEmailKey) ||
+        null
+      );
+    }
+    return activeRegs.find((r) => Boolean(tutorIdKey && r.id === tutorIdKey)) || null;
+  }, [tutorRegistrations, tutorEmailKey, tutorIdKey, tutorFbUidKey]);
 
   const trackInfo = useMemo(() => {
     const regAny = matchingReg as any;

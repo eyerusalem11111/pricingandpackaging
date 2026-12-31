@@ -6,6 +6,7 @@ import {
   recordPersistedDeletedIds,
   removePersistedDeletedIds,
   isRecordDeletedByMap,
+  isSoftDeletedOrArchivedRecord,
   wipeUserScopedSessionState,
   normalizeSessionRole,
   readTabSessionBinding,
@@ -13,6 +14,7 @@ import {
   writeRoleSessionState,
   getRoleSessionToken,
   clearRoleSessionState,
+  clearAllRoleSessionTokens,
   getActiveOwnerUid,
   normalizeOwnerUid,
 } from './safeStorage';
@@ -247,6 +249,7 @@ const STORAGE_KEY_TO_STATE_PROP: Record<string, string> = {
   ador_academic_qualification_docs: 'academicQualificationDocs',
   ador_signed_contracts: 'signedContracts',
   ador_educational_blog_posts: 'educationalBlogPosts',
+  ador_pricing_packages: 'pricingPackages',
   ador_audit_log_revisions: 'auditHistory',
   ador_soft_trash_vault: 'trashVault',
 };
@@ -328,17 +331,138 @@ export async function fetchWithTimeout(
   }
 }
 
+export type FetchErrorKind =
+  | 'none'
+  | 'aborted'
+  | 'socket'
+  | 'rate_limit'
+  | 'server_error'
+  | 'client_error';
+
+export interface FetchResilienceOutcome {
+  response: Response | null;
+  errorKind: FetchErrorKind;
+  externallyAborted: boolean;
+  retryAfterMs: number;
+  errorMessage: string;
+}
+
+function parseRetryAfterMs(res: Response): number {
+  try {
+    const raw = res.headers?.get('Retry-After');
+    if (!raw) return 0;
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(120_000, Math.max(5_000, Math.round(secs * 1000)));
+    }
+    const dateMs = Date.parse(raw);
+    if (!Number.isNaN(dateMs)) {
+      const diff = dateMs - Date.now();
+      if (diff > 0) return Math.min(120_000, Math.max(5_000, diff));
+    }
+  } catch {}
+  return 0;
+}
+
+function classifyThrownFetchError(err: unknown): { kind: 'aborted' | 'socket'; message: string } {
+  const msg = String((err as any)?.message || err || '').trim();
+  const name = String((err as any)?.name || '').trim();
+  if (
+    /err_socket_not_connected|err_connection_closed|err_connection_reset|err_connection_refused|err_network_changed|failed to fetch|networkerror|load failed|socket|econnreset|econnrefused|connection closed|net::/i.test(
+      msg
+    )
+  ) {
+    return { kind: 'socket', message: msg || 'Network connection dropped' };
+  }
+  if (name === 'AbortError' || /abort|timeout/i.test(msg)) {
+    return { kind: 'aborted', message: msg || 'Request aborted or timed out' };
+  }
+  if (err instanceof TypeError) {
+    return { kind: 'socket', message: msg || 'Network request failed' };
+  }
+  return { kind: 'socket', message: msg || 'Connection failure' };
+}
+
+export async function fetchWithResilienceDetails(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 3500,
+  externalSignal?: AbortSignal
+): Promise<FetchResilienceOutcome> {
+  if (externalSignal?.aborted) {
+    return {
+      response: null,
+      errorKind: 'aborted',
+      externallyAborted: true,
+      retryAfterMs: 0,
+      errorMessage: 'Aborted by caller',
+    };
+  }
+  try {
+    const res = await fetchWithTimeout(url, init, timeoutMs, externalSignal);
+    if (res.status === 429) {
+      return {
+        response: res,
+        errorKind: 'rate_limit',
+        externallyAborted: false,
+        retryAfterMs: parseRetryAfterMs(res) || 30_000,
+        errorMessage: 'HTTP 429 Too Many Requests',
+      };
+    }
+    if (res.status >= 500 && res.status <= 599) {
+      return {
+        response: res,
+        errorKind: 'server_error',
+        externallyAborted: false,
+        retryAfterMs: 0,
+        errorMessage: `HTTP ${res.status}`,
+      };
+    }
+    if (!res.ok) {
+      return {
+        response: res,
+        errorKind: 'client_error',
+        externallyAborted: false,
+        retryAfterMs: 0,
+        errorMessage: `HTTP ${res.status}`,
+      };
+    }
+    return {
+      response: res,
+      errorKind: 'none',
+      externallyAborted: false,
+      retryAfterMs: 0,
+      errorMessage: '',
+    };
+  } catch (err) {
+    if (externalSignal?.aborted) {
+      return {
+        response: null,
+        errorKind: 'aborted',
+        externallyAborted: true,
+        retryAfterMs: 0,
+        errorMessage: 'Aborted by caller',
+      };
+    }
+    const classified = classifyThrownFetchError(err);
+    return {
+      response: null,
+      errorKind: classified.kind,
+      externallyAborted: false,
+      retryAfterMs: 0,
+      errorMessage: classified.message,
+    };
+  }
+}
+
 export async function fetchWithTimeoutSafe(
   url: string,
   init: RequestInit = {},
   timeoutMs = 3500,
   externalSignal?: AbortSignal
 ): Promise<Response | null> {
-  try {
-    return await fetchWithTimeout(url, init, timeoutMs, externalSignal);
-  } catch {
-    return null;
-  }
+  const outcome = await fetchWithResilienceDetails(url, init, timeoutMs, externalSignal);
+  return outcome.response;
 }
 
 export const getRestEndpoints = (): {
@@ -412,33 +536,45 @@ function resolveActiveTabSessionIdentity(roleHint?: string, userIdHint?: string,
   let userId = String(userIdHint || '').trim();
   let email = String(emailHint || '').trim().toLowerCase();
   if (typeof window !== 'undefined') {
-    const binding = readTabSessionBinding();
-    if (binding && (!role || binding.role === role)) {
-      if (!role) role = normalizeSessionRole(binding.role) || '';
-      if (!userId && binding.userId) userId = binding.userId;
-      if (!email && binding.email) email = binding.email;
-    }
+    let currentUserRole = '';
+    let currentUserId = '';
+    let currentUserEmail = '';
     try {
       const rawUser = safeStorage.getItem('ador_current_user');
       if (rawUser) {
         const parsed = JSON.parse(rawUser);
         const parsedRole = normalizeSessionRole(parsed?.role) || '';
         if (parsedRole && (!role || parsedRole === role)) {
+          currentUserRole = parsedRole;
+          currentUserId = String(parsed?.id || '').trim();
+          currentUserEmail = String(parsed?.email || '').trim().toLowerCase();
           if (!role) role = parsedRole;
-          if (!userId && parsed?.id) userId = String(parsed.id).trim();
-          if (!email && parsed?.email) email = String(parsed.email).trim().toLowerCase();
+          if (!userId && currentUserId) userId = currentUserId;
+          if (!email && currentUserEmail) email = currentUserEmail;
         }
       }
     } catch {}
-    if (role && (!userId || !email)) {
-      const roleSlot = readRoleSessionState(role);
-      if (roleSlot?.user) {
-        if (!userId && roleSlot.user.id) userId = String(roleSlot.user.id).trim();
-        if (!email && roleSlot.user.email) email = String(roleSlot.user.email).trim().toLowerCase();
+    const binding = readTabSessionBinding();
+    if (binding && (!role || binding.role === role)) {
+      const bindingEmail = String(binding.email || '').trim().toLowerCase();
+      const bindingSameAccount = !currentUserEmail || !bindingEmail || currentUserEmail === bindingEmail;
+      if (bindingSameAccount) {
+        if (!role) role = normalizeSessionRole(binding.role) || '';
+        if (!userId && binding.userId) userId = binding.userId;
+        if (!email && bindingEmail) email = bindingEmail;
       }
     }
+    if (role && (!userId || !email)) {
+      const roleSlot = readRoleSessionState(role);
+      const slotEmail = String(roleSlot?.user?.email || '').trim().toLowerCase();
+      if (roleSlot?.user && (!email || !slotEmail || slotEmail === email)) {
+        if (!userId && roleSlot.user.id) userId = String(roleSlot.user.id).trim();
+        if (!email && slotEmail) email = slotEmail;
+      }
+    }
+    void currentUserRole;
   }
-  const token = role ? getRoleSessionToken(role) : '';
+  const token = role ? getRoleSessionToken(role, userId, email) : '';
   return {
     role: role || 'guest',
     userId,
@@ -1011,9 +1147,14 @@ class CrossTabSyncManager {
   private pullInFlight = false;
   private inFlightPullPromise: Promise<boolean> | null = null;
   private inFlightPullKey = '';
+  private inFlightPullRole = '';
+  private inFlightPullStartedAt = 0;
+  private inFlightPullManual = false;
   private pullAbortController: AbortController | null = null;
   private consecutivePullFailures = 0;
   private nextAllowedPullAt = 0;
+  private circuitOpenUntil = 0;
+  private lastFailureReason = '';
   private hasInitialPullCompleted = false;
   private lastServerRevision = 0;
   private lastPullCompletedAt = 0;
@@ -1113,23 +1254,22 @@ class CrossTabSyncManager {
       });
 
       // Debounced revalidation on visibilitychange, window focus, pageshow, and network reconnect
+      // Never runs for role=guest, before sign-in completes, while document.hidden, or while circuit breaker is open
       const handleVisibilityOrFocusRevalidate = () => {
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        if (this.isPageHidden()) {
+          this.stopPolling();
+          return;
+        }
+        this.ensurePollingLifecycle();
         if (this.activeMutations > 0) return;
-        const currentOwner = this.activeOwnerUid || getActiveOwnerUid();
-        const isProtectedDashboard =
-          this.activeDashboardRole === 'admin' ||
-          this.activeDashboardRole === 'parent' ||
-          this.activeDashboardRole === 'tutor';
-        if (isProtectedDashboard && !currentOwner) return;
-        if (!currentOwner && (!this.activeDashboardRole || this.activeDashboardRole === 'guest')) return;
-        if (this.activeDashboardRole === 'admin' && currentOwner) {
+        if (!this.isAuthenticatedDashboardSession()) return;
+        const now = Date.now();
+        if (this.isCircuitBreakerOpen() || now < this.nextAllowedPullAt) return;
+        if (this.activeDashboardRole === 'admin') {
           void this.fetchDailyReportsCount(true);
         }
-        const now = Date.now();
-        if (now < this.nextAllowedPullAt) return;
         if (this.hasInitialPullCompleted && now - this.lastPullCompletedAt < 8000) return;
-        this.pullUnifiedStateFromServer(false);
+        void this.pullUnifiedStateFromServer(false);
       };
       window.addEventListener('focus', handleVisibilityOrFocusRevalidate);
       window.addEventListener('pageshow', handleVisibilityOrFocusRevalidate);
@@ -1138,36 +1278,148 @@ class CrossTabSyncManager {
         document.addEventListener('visibilitychange', handleVisibilityOrFocusRevalidate);
       }
 
-      // Deferred fallback initial fetch only if App.tsx has not already initiated a scoped pull
-      setTimeout(() => {
-        if (!this.hasInitialPullCompleted && !this.pullInFlight && this.lastPullCompletedAt === 0) {
-          this.pullUnifiedStateFromServer(false);
-        }
-      }, 600);
-
-      // Fast cross-device polling every 12s while visible (paused cleanly when tab is hidden)
-      let pollTickCount = 0;
-      this.pollIntervalId = setInterval(() => {
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-        if (this.activeMutations > 0) return;
-        if (Date.now() < this.nextAllowedPullAt) return;
-        pollTickCount += 1;
-        const isDashboardOpen =
-          this.activeDashboardRole === 'admin' ||
-          this.activeDashboardRole === 'parent' ||
-          this.activeDashboardRole === 'tutor';
-        if (this.activeDashboardRole === 'admin') {
-          void this.fetchDailyReportsCount(true);
-        }
-        if (!isDashboardOpen && pollTickCount % 2 !== 0) return;
-        this.pullUnifiedStateFromServer(false);
-      }, 12000);
+      // Polling loop starts ONLY once an authenticated non-guest dashboard session is active and tab is visible
+      this.ensurePollingLifecycle();
 
       const { isWordPress } = getRestEndpoints();
       if (!isWordPress) {
         this.initRealtimeStream();
       }
     }
+  }
+
+  private isPageHidden(): boolean {
+    return typeof document !== 'undefined' && (Boolean(document.hidden) || document.visibilityState === 'hidden');
+  }
+
+  private isAuthenticatedDashboardSession(): boolean {
+    const dashRole = this.activeDashboardRole;
+    if (dashRole !== 'admin' && dashRole !== 'parent' && dashRole !== 'tutor') {
+      return false;
+    }
+    const currentOwner = this.activeOwnerUid || getActiveOwnerUid();
+    if (!currentOwner || currentOwner === 'guest') {
+      return false;
+    }
+    const ident = resolveActiveTabSessionIdentity(dashRole);
+    if (!ident.role || ident.role === 'guest' || ident.role !== dashRole) {
+      return false;
+    }
+    if (!ident.token && (!ident.userId || ident.userId === 'guest')) {
+      return false;
+    }
+    return true;
+  }
+
+  public isCircuitBreakerOpen(): boolean {
+    return Date.now() < this.circuitOpenUntil;
+  }
+
+  public getConnectionHealth(): {
+    circuitOpen: boolean;
+    nextRetryAt: number;
+    consecutiveFailures: number;
+    lastErrorReason: string;
+  } {
+    return {
+      circuitOpen: this.isCircuitBreakerOpen(),
+      nextRetryAt: Math.max(this.circuitOpenUntil, this.nextAllowedPullAt),
+      consecutiveFailures: this.consecutivePullFailures,
+      lastErrorReason: this.lastFailureReason,
+    };
+  }
+
+  private emitConnectionStatusEvent(status: 'healthy' | 'degraded' | 'circuit_open', retryAt = 0, reason = ''): void {
+    if (typeof window === 'undefined') return;
+    try {
+      window.dispatchEvent(
+        new CustomEvent('ador_sync_connection_status', {
+          detail: {
+            status,
+            retryAt,
+            reason,
+            consecutiveFailures: this.consecutivePullFailures,
+          },
+        })
+      );
+    } catch {}
+  }
+
+  public resetCircuitBreaker(): void {
+    const wasDegraded = this.consecutivePullFailures > 0 || this.circuitOpenUntil > 0;
+    this.consecutivePullFailures = 0;
+    this.nextAllowedPullAt = 0;
+    this.circuitOpenUntil = 0;
+    this.lastFailureReason = '';
+    if (wasDegraded) {
+      this.emitConnectionStatusEvent('healthy', 0, '');
+    }
+    this.ensurePollingLifecycle();
+  }
+
+  public recordBackendTransientFailure(
+    kind: 'aborted' | 'socket' | 'rate_limit' | 'server_error',
+    retryAfterMs = 0
+  ): void {
+    const now = Date.now();
+    this.consecutivePullFailures = Math.min(this.consecutivePullFailures + 1, 6);
+    const expMs = Math.min(120_000, 4000 * Math.pow(2, this.consecutivePullFailures - 1));
+    const jitterMs = Math.round(expMs * 0.12 * Math.random());
+    const effectiveWaitMs =
+      kind === 'rate_limit' ? Math.max(expMs, retryAfterMs || 30_000) : expMs + jitterMs;
+    this.nextAllowedPullAt = Math.max(this.nextAllowedPullAt, now + effectiveWaitMs);
+    this.lastFailureReason = kind;
+
+    if (kind === 'rate_limit' || this.consecutivePullFailures >= 2) {
+      const pauseMs =
+        kind === 'rate_limit'
+          ? Math.max(effectiveWaitMs, 30_000)
+          : Math.min(120_000, Math.max(effectiveWaitMs, 30_000));
+      this.circuitOpenUntil = Math.max(this.circuitOpenUntil, now + pauseMs);
+      this.emitConnectionStatusEvent('circuit_open', this.circuitOpenUntil, kind);
+    } else {
+      this.emitConnectionStatusEvent('degraded', this.nextAllowedPullAt, kind);
+    }
+  }
+
+  public clearBackendTransientFailure(): void {
+    const hadIssue = this.consecutivePullFailures > 0 || this.circuitOpenUntil > 0 || this.nextAllowedPullAt > 0;
+    this.consecutivePullFailures = 0;
+    this.nextAllowedPullAt = 0;
+    this.circuitOpenUntil = 0;
+    this.lastFailureReason = '';
+    if (hadIssue) {
+      this.emitConnectionStatusEvent('healthy', 0, '');
+    }
+  }
+
+  private stopPolling(): void {
+    if (this.pollIntervalId !== null) {
+      clearInterval(this.pollIntervalId);
+      this.pollIntervalId = null;
+    }
+  }
+
+  private ensurePollingLifecycle(): void {
+    if (typeof window === 'undefined') return;
+    if (this.isPageHidden() || !this.isAuthenticatedDashboardSession()) {
+      this.stopPolling();
+      return;
+    }
+    if (this.pollIntervalId !== null) return;
+    this.pollIntervalId = setInterval(() => {
+      if (this.isPageHidden() || !this.isAuthenticatedDashboardSession()) {
+        this.stopPolling();
+        return;
+      }
+      if (this.activeMutations > 0) return;
+      const now = Date.now();
+      if (this.isCircuitBreakerOpen() || now < this.nextAllowedPullAt) return;
+      if (this.activeDashboardRole === 'admin') {
+        void this.fetchDailyReportsCount(true);
+      }
+      void this.pullUnifiedStateFromServer(false);
+    }, 12000);
   }
 
   private initRealtimeStream() {
@@ -1177,25 +1429,27 @@ class CrossTabSyncManager {
       this.sseSource = new EventSource(sseUrl);
 
       this.sseSource.addEventListener('connected', (event: MessageEvent) => {
+        if (this.isPageHidden() || !this.isAuthenticatedDashboardSession() || this.isCircuitBreakerOpen()) return;
         try {
           const data = JSON.parse(event.data || '{}');
           if (!this.hasInitialPullCompleted || (data.lastUpdated && data.lastUpdated > this.lastServerRevision)) {
-            this.pullUnifiedStateFromServer(true);
+            void this.pullUnifiedStateFromServer(true);
           }
         } catch {
-          this.pullUnifiedStateFromServer(true);
+          void this.pullUnifiedStateFromServer(true);
         }
       });
 
       const handleRemoteMutationEvent = (event: MessageEvent) => {
+        if (this.isPageHidden() || !this.isAuthenticatedDashboardSession() || this.isCircuitBreakerOpen()) return;
         try {
           const data = JSON.parse(event.data || '{}');
           if (data.sourceClientId && data.sourceClientId === this.clientId) {
             return;
           }
-          this.pullUnifiedStateFromServer(true);
+          void this.pullUnifiedStateFromServer(true);
         } catch {
-          this.pullUnifiedStateFromServer(true);
+          void this.pullUnifiedStateFromServer(true);
         }
       };
 
@@ -1204,7 +1458,8 @@ class CrossTabSyncManager {
       this.sseSource.addEventListener('DESK_STATE_UPDATED', handleRemoteMutationEvent);
 
       this.sseSource.addEventListener('credentials_updated', () => {
-        this.pullUnifiedStateFromServer(true);
+        if (this.isPageHidden() || !this.isAuthenticatedDashboardSession() || this.isCircuitBreakerOpen()) return;
+        void this.pullUnifiedStateFromServer(true);
       });
 
       this.sseSource.addEventListener('webrtc_signal', (event: MessageEvent) => {
@@ -1248,6 +1503,8 @@ class CrossTabSyncManager {
       this.fetchedAdminTabs.clear();
       this.consecutivePullFailures = 0;
       this.nextAllowedPullAt = 0;
+      this.circuitOpenUntil = 0;
+      this.lastFailureReason = '';
       if (this.pullAbortController) {
         try {
           this.pullAbortController.abort();
@@ -1256,6 +1513,7 @@ class CrossTabSyncManager {
     }
     this.activeDashboardRole = normalizedRole;
     this.activeDashboardTab = normalizedTab;
+    this.ensurePollingLifecycle();
   }
 
   public setActiveOwnerUid(uid?: string | null): void {
@@ -1264,6 +1522,7 @@ class CrossTabSyncManager {
       this.resetCachesForSessionChange();
     }
     this.activeOwnerUid = clean;
+    this.ensurePollingLifecycle();
   }
 
   public getActiveOwnerUid(): string {
@@ -1271,11 +1530,14 @@ class CrossTabSyncManager {
   }
 
   public resetCachesForSessionChange(options?: { clearListeners?: boolean; closeStream?: boolean }): void {
+    this.stopPolling();
     this.mutationEpoch += 1;
     this.lastServerRevision = 0;
     this.lastPullCompletedAt = 0;
     this.consecutivePullFailures = 0;
     this.nextAllowedPullAt = 0;
+    this.circuitOpenUntil = 0;
+    this.lastFailureReason = '';
     this.hasInitialPullCompleted = false;
     this.fetchedAdminTabs.clear();
     this.cachedAdminCounts = {};
@@ -1291,6 +1553,10 @@ class CrossTabSyncManager {
     this.pullInFlight = false;
     this.inFlightPullPromise = null;
     this.inFlightPullKey = '';
+    this.inFlightPullRole = '';
+    this.inFlightPullStartedAt = 0;
+    this.inFlightPullManual = false;
+    this.emitConnectionStatusEvent('healthy', 0, '');
     if (this.notifyTimeout) {
       clearTimeout(this.notifyTimeout);
       this.notifyTimeout = null;
@@ -1320,6 +1586,7 @@ class CrossTabSyncManager {
     const cleanTab = String(tab || '').trim().toLowerCase();
     const defaultIncludeMap: Record<string, string> = {
       blog: 'educationalBlogPosts',
+      pricing: 'pricingPackages',
       daily_reports: 'dailyAttendanceLogs,parents',
       qualifications: 'academicQualificationDocs,tutors',
       inquiries: 'parentInquiries',
@@ -1354,6 +1621,8 @@ class CrossTabSyncManager {
     totalCount: number;
   } | null> {
     if (typeof window === 'undefined') return null;
+    if (this.isPageHidden() || !this.isAuthenticatedDashboardSession()) return null;
+    if (this.isCircuitBreakerOpen() || Date.now() < this.nextAllowedPullAt) return null;
     if (this.dailyCountInFlight) return this.dailyCountInFlight;
 
     const run = (async () => {
@@ -1377,7 +1646,7 @@ class CrossTabSyncManager {
           : [`/api/daily-reports/count?t=${t}&_r=${rand}&includeLogs=${inc}`];
 
         for (const url of candidates) {
-          const res = await fetchWithTimeoutSafe(
+          const outcome = await fetchWithResilienceDetails(
             url,
             {
               method: 'GET',
@@ -1387,10 +1656,21 @@ class CrossTabSyncManager {
             },
             3000
           );
+          if (
+            outcome.errorKind === 'socket' ||
+            outcome.errorKind === 'aborted' ||
+            outcome.errorKind === 'rate_limit' ||
+            outcome.errorKind === 'server_error'
+          ) {
+            this.recordBackendTransientFailure(outcome.errorKind, outcome.retryAfterMs);
+            break;
+          }
+          const res = outcome.response;
           if (!res || !res.ok) continue;
           const parsed = await res.json().catch(() => null);
           const inner = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
           if (!inner || typeof inner !== 'object') continue;
+          this.clearBackendTransientFailure();
 
           if (inner.deletedIds && typeof inner.deletedIds === 'object') {
             this.deletedIds = recordPersistedDeletedIds(inner.deletedIds);
@@ -1520,24 +1800,46 @@ class CrossTabSyncManager {
 
   public async pullUnifiedStateFromServer(
     force = false,
-    options?: { tab?: string; include?: string; skipSince?: boolean }
+    options?: { tab?: string; include?: string; skipSince?: boolean; manualRetry?: boolean }
   ): Promise<boolean> {
     if (typeof window === 'undefined') return false;
     if (this.activeMutations > 0) {
       return false;
     }
+    const isManualRetry = Boolean(options?.manualRetry);
+    if (isManualRetry) {
+      this.resetCircuitBreaker();
+    }
     const now = Date.now();
+    const tabIdentityPreview = resolveActiveTabSessionIdentity(
+      this.activeDashboardRole && this.activeDashboardRole !== 'guest' ? this.activeDashboardRole : undefined
+    );
+    const resolvedRolePreview = tabIdentityPreview.role || this.activeDashboardRole || 'guest';
+
     if (!force) {
-      if (now < this.nextAllowedPullAt) return false;
+      // Never poll while hidden, for role=guest, before sign-in completes, or during backoff/circuit-breaker pause
+      if (this.isPageHidden()) return false;
+      if (resolvedRolePreview === 'guest' || !this.isAuthenticatedDashboardSession()) return false;
+      if (this.isCircuitBreakerOpen() || now < this.nextAllowedPullAt) return false;
       if (this.hasInitialPullCompleted) {
         if (now - this.lastMutationCompletedAt < 1200 || now - this.lastPullCompletedAt < 3000) {
           return false;
         }
       }
+    } else if (!isManualRetry) {
+      if (this.isCircuitBreakerOpen() || now < this.nextAllowedPullAt) {
+        return false;
+      }
     }
-    const requestKey = `${this.activeDashboardRole}|${options?.tab || this.activeDashboardTab || ''}|${options?.include || ''}|${force ? 'f' : 's'}`;
+
+    const requestKey = `${resolvedRolePreview}|${options?.tab || this.activeDashboardTab || ''}|${options?.include || ''}|${force ? 'f' : 's'}`;
     if (this.pullInFlight && this.inFlightPullPromise) {
-      if (this.inFlightPullKey === requestKey || !force) {
+      if (
+        !isManualRetry &&
+        (this.inFlightPullKey === requestKey ||
+          !force ||
+          (this.inFlightPullRole === resolvedRolePreview && now - this.inFlightPullStartedAt < 2500))
+      ) {
         return this.inFlightPullPromise;
       }
       if (this.pullAbortController) {
@@ -1550,75 +1852,86 @@ class CrossTabSyncManager {
     const perfStart = typeof performance !== 'undefined' && performance.now ? performance.now() : 0;
     this.pullInFlight = true;
     this.inFlightPullKey = requestKey;
+    this.inFlightPullRole = resolvedRolePreview;
+    this.inFlightPullStartedAt = now;
+    this.inFlightPullManual = isManualRetry;
     const isFirstPull = !this.hasInitialPullCompleted;
     const pullEpoch = this.mutationEpoch;
     const abortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
     this.pullAbortController = abortController;
 
     const runPromise = (async (): Promise<boolean> => {
+      let recordedTransientThisRun = false;
       try {
         const { isWordPress, syncUrl, ajaxUrl, headers } = getRestEndpoints();
-        const cb = Date.now();
-        const rand = Math.random().toString(36).slice(2, 7);
-        const tabIdentity = resolveActiveTabSessionIdentity(
-          this.activeDashboardRole && this.activeDashboardRole !== 'guest' ? this.activeDashboardRole : undefined
-        );
-        const roleParam = tabIdentity.role || this.activeDashboardRole || 'guest';
-        const userIdParam = tabIdentity.userId;
-        const emailParam = tabIdentity.email;
-
+        const rolePreview =
+          this.activeDashboardRole && this.activeDashboardRole !== 'guest' ? this.activeDashboardRole : undefined;
+        let tabIdentity = resolveActiveTabSessionIdentity(rolePreview);
+        let roleParam = tabIdentity.role || this.activeDashboardRole || 'guest';
+        let userIdParam = tabIdentity.userId;
+        let emailParam = tabIdentity.email;
         const activeTab = (options?.tab || this.activeDashboardTab || (roleParam === 'admin' ? 'parent_desk' : '')).trim();
-        const sincePart =
-          !force && !options?.skipSince && this.lastServerRevision > 0
-            ? `&since=${encodeURIComponent(String(this.lastServerRevision))}`
-            : '';
-        const adminScopePart =
-          roleParam === 'admin'
-            ? `&scoped=1${activeTab ? `&tab=${encodeURIComponent(activeTab)}` : ''}${options?.include ? `&include=${encodeURIComponent(options.include)}` : ''}`
-            : '';
-        const forcePart = force ? '&force=1' : '';
 
-        const metaOnlyPart = roleParam === 'admin' || roleParam === 'tutor' ? '&metaOnly=1' : '';
-        const sessionToken = tabIdentity.token || '';
-        const tokenPart = sessionToken ? `&token=${encodeURIComponent(sessionToken)}` : '';
-        const reqHeadersWithToken = getScopedSessionHeaders(headers, roleParam, userIdParam, emailParam);
-        const scopeQs = `&role=${encodeURIComponent(roleParam)}${userIdParam ? `&userId=${encodeURIComponent(userIdParam)}` : ''}${emailParam ? `&email=${encodeURIComponent(emailParam)}` : ''}${tokenPart}${sincePart}${adminScopePart}${metaOnlyPart}${forcePart}`;
+        const buildGetCandidates = (): Array<{ url: string; reqHeaders: Record<string, string> }> => {
+          tabIdentity = resolveActiveTabSessionIdentity(rolePreview);
+          roleParam = tabIdentity.role || this.activeDashboardRole || 'guest';
+          userIdParam = tabIdentity.userId;
+          emailParam = tabIdentity.email;
+          const cb = Date.now();
+          const rand = Math.random().toString(36).slice(2, 7);
+          const sincePart =
+            !force && !options?.skipSince && this.lastServerRevision > 0
+              ? `&since=${encodeURIComponent(String(this.lastServerRevision))}`
+              : '';
+          const adminScopePart =
+            roleParam === 'admin'
+              ? `&scoped=1${activeTab ? `&tab=${encodeURIComponent(activeTab)}` : ''}${options?.include ? `&include=${encodeURIComponent(options.include)}` : ''}`
+              : '';
+          const forcePart = force ? '&force=1' : '';
+          const metaOnlyPart = roleParam === 'admin' || roleParam === 'tutor' ? '&metaOnly=1' : '';
+          const sessionToken = tabIdentity.token || '';
+          const tokenPart = sessionToken ? `&token=${encodeURIComponent(sessionToken)}` : '';
+          const reqHeadersWithToken = getScopedSessionHeaders(headers, roleParam, userIdParam, emailParam);
+          const scopeQs = `&role=${encodeURIComponent(roleParam)}${userIdParam ? `&userId=${encodeURIComponent(userIdParam)}` : ''}${emailParam ? `&email=${encodeURIComponent(emailParam)}` : ''}${tokenPart}${sincePart}${adminScopePart}${metaOnlyPart}${forcePart}`;
 
-        const getCandidates: Array<{ url: string; reqHeaders: Record<string, string> }> = isWordPress
-          ? [
-              ...(ajaxUrl
-                ? [
-                    {
-                      url: `${ajaxUrl}${ajaxUrl.includes('?') ? '&' : '?'}action=ador_get_state&_t=${cb}&_r=${rand}${scopeQs}`,
-                      reqHeaders: reqHeadersWithToken,
-                    },
-                  ]
-                : []),
-              {
-                url: `${syncUrl}${syncUrl.includes('?') ? '&' : '?'}_t=${cb}&_r=${rand}${scopeQs}`,
-                reqHeaders: reqHeadersWithToken,
-              },
-            ]
-          : [
-              {
-                url: `/api/state?_t=${cb}&_r=${rand}${scopeQs}`,
-                reqHeaders: reqHeadersWithToken,
-              },
-              {
-                url: `${syncUrl}${syncUrl.includes('?') ? '&' : '?'}_t=${cb}&_r=${rand}${scopeQs}`,
-                reqHeaders: reqHeadersWithToken,
-              },
-            ];
+          return isWordPress
+            ? [
+                ...(ajaxUrl
+                  ? [
+                      {
+                        url: `${ajaxUrl}${ajaxUrl.includes('?') ? '&' : '?'}action=ador_get_state&_t=${cb}&_r=${rand}${scopeQs}`,
+                        reqHeaders: reqHeadersWithToken,
+                      },
+                    ]
+                  : []),
+                {
+                  url: `${syncUrl}${syncUrl.includes('?') ? '&' : '?'}_t=${cb}&_r=${rand}${scopeQs}`,
+                  reqHeaders: reqHeadersWithToken,
+                },
+              ]
+            : [
+                {
+                  url: `/api/state?_t=${cb}&_r=${rand}${scopeQs}`,
+                  reqHeaders: reqHeadersWithToken,
+                },
+                {
+                  url: `${syncUrl}${syncUrl.includes('?') ? '&' : '?'}_t=${cb}&_r=${rand}${scopeQs}`,
+                  reqHeaders: reqHeadersWithToken,
+                },
+              ];
+        };
 
+        let getCandidates = buildGetCandidates();
         let res: Response | null = null;
         let rawData: any = null;
+        let hasRefreshedSessionToken = false;
         const pullStartedAt = Date.now();
         for (let idx = 0; idx < getCandidates.length; idx += 1) {
           const cand = getCandidates[idx];
           if (abortController?.signal.aborted) break;
-          if (idx > 0 && Date.now() - pullStartedAt >= 3800) break;
-          const candidateTimeout = idx === 0 ? 3000 : 2000;
-          const candidateRes = await fetchWithTimeoutSafe(
+          if (idx > 0 && !hasRefreshedSessionToken && Date.now() - pullStartedAt >= 3800) break;
+          const candidateTimeout = idx === 0 ? 3500 : 2500;
+          const outcome = await fetchWithResilienceDetails(
             cand.url,
             {
               method: 'GET',
@@ -1629,6 +1942,21 @@ class CrossTabSyncManager {
             candidateTimeout,
             abortController?.signal
           );
+          if (outcome.externallyAborted || abortController?.signal.aborted) {
+            break;
+          }
+          if (
+            outcome.errorKind === 'socket' ||
+            outcome.errorKind === 'aborted' ||
+            outcome.errorKind === 'rate_limit' ||
+            outcome.errorKind === 'server_error'
+          ) {
+            // Stop immediately so dead sockets / 429 / 5xx do not pile onto secondary fallback endpoints
+            this.recordBackendTransientFailure(outcome.errorKind, outcome.retryAfterMs);
+            recordedTransientThisRun = true;
+            break;
+          }
+          const candidateRes = outcome.response;
           if (candidateRes && (candidateRes.status === 401 || candidateRes.status === 403 || candidateRes.status === 410)) {
             const errParsed = await candidateRes.json().catch(() => null);
             const errData = errParsed?.data && typeof errParsed.data === 'object' ? errParsed.data : errParsed;
@@ -1637,24 +1965,69 @@ class CrossTabSyncManager {
               (roleParam === 'parent' ? 'parent' : 'tutor');
             if (errData?.accountDeleted === true || candidateRes.status === 410) {
               this.hasInitialPullCompleted = true;
+              console.warn('[AdorAuthBounce] account_deleted', {
+                reasonCode: 'account_deleted',
+                source: 'pullUnifiedStateFromServer',
+                status: candidateRes.status,
+                role: expRole,
+                email: emailParam,
+                userId: userIdParam,
+              });
               if (expRole === 'parent' || expRole === 'tutor') {
                 dispatchAccountExpiredEvent(expRole, emailParam, userIdParam, true);
               }
               return false;
             }
-            if (
-              errData?.sessionRevoked === true ||
-              errData?.code === 'session_mismatch' ||
-              errData?.code === 'session_revoked' ||
-              roleParam === 'parent' ||
-              roleParam === 'tutor'
-            ) {
-              this.hasInitialPullCompleted = true;
-              if (expRole === 'parent' || expRole === 'tutor' || expRole === 'admin') {
-                dispatchSessionResetEvent(expRole, emailParam, userIdParam, errData?.error || errData?.reason);
+            const bounceCode = candidateRes.status === 401 ? 'sync_401' : 'sync_403';
+            if (!hasRefreshedSessionToken && roleParam !== 'guest' && (roleParam === 'tutor' || roleParam === 'parent' || roleParam === 'admin')) {
+              hasRefreshedSessionToken = true;
+              let refreshedUser: any = null;
+              try {
+                const liveRaw = safeStorage.getItem('ador_current_user');
+                if (liveRaw) {
+                  const parsed = JSON.parse(liveRaw);
+                  const liveRole = normalizeSessionRole(parsed?.role) || '';
+                  const liveEmail = String(parsed?.email || '').trim().toLowerCase();
+                  if (liveRole === roleParam && (!emailParam || !liveEmail || liveEmail === emailParam)) {
+                    refreshedUser = parsed;
+                  }
+                }
+              } catch {}
+              clearRoleSessionState(roleParam);
+              clearAllRoleSessionTokens();
+              console.warn(`[AdorAuthBounce] ${bounceCode}`, {
+                reasonCode: bounceCode,
+                action: 'refresh_stale_session_once',
+                source: 'pullUnifiedStateFromServer',
+                role: roleParam,
+                userId: userIdParam,
+                email: emailParam,
+                serverCode: errData?.code || errParsed?.code || '',
+                serverReason: errData?.reason || errData?.error || errParsed?.message || '',
+              });
+              if (refreshedUser) {
+                const freshTok = writeRoleSessionState(refreshedUser, undefined, roleParam, { forceNewToken: true });
+                await syncSessionToServer(refreshedUser, roleParam, {
+                  forceNewToken: true,
+                  explicitToken: freshTok,
+                }).catch(() => {});
+                if (abortController?.signal.aborted || this.activeMutations > 0 || this.mutationEpoch !== pullEpoch) {
+                  return false;
+                }
+                getCandidates = buildGetCandidates();
+                idx = -1;
+                continue;
               }
-              return false;
             }
+            console.warn(`[AdorAuthBounce] ${bounceCode}`, {
+              reasonCode: bounceCode,
+              action: 'ignored_kept_active_session',
+              source: 'pullUnifiedStateFromServer',
+              role: roleParam,
+              serverCode: errData?.code || errParsed?.code || '',
+              serverReason: errData?.reason || errData?.error || errParsed?.message || '',
+            });
+            continue;
           }
           if (candidateRes && candidateRes.ok) {
             const parsed = await candidateRes.json().catch(() => null);
@@ -1670,9 +2043,9 @@ class CrossTabSyncManager {
         }
         if (abortController?.signal.aborted || this.activeMutations > 0 || this.mutationEpoch !== pullEpoch) return false;
         if (!res || !rawData) {
-          this.consecutivePullFailures = Math.min(this.consecutivePullFailures + 1, 5);
-          const backoffMs = Math.min(60000, 4000 * Math.pow(2, this.consecutivePullFailures - 1));
-          this.nextAllowedPullAt = Date.now() + backoffMs;
+          if (!recordedTransientThisRun) {
+            this.recordBackendTransientFailure('socket');
+          }
           return false;
         }
 
@@ -1692,15 +2065,30 @@ class CrossTabSyncManager {
             ) {
               return false;
             }
-            const respRole = rawData.role ? normalizeSessionRole(rawData.role) : '';
-            if (respRole && respRole !== roleParam) {
-              dispatchSessionResetEvent(roleParam, emailParam, userIdParam, 'role_mismatch');
+            const rawRespRole = String(rawData.role || '').trim().toLowerCase();
+            const respRole = rawData.role ? normalizeSessionRole(rawData.role) : null;
+            if (rawRespRole === 'guest' || (respRole && respRole !== roleParam)) {
+              const mismatchCode = rawRespRole === 'guest' ? 'guest_response' : 'role_mismatch';
+              console.warn(`[AdorAuthBounce] ${mismatchCode}`, {
+                reasonCode: mismatchCode,
+                action: 'ignored_kept_active_session',
+                source: 'pullUnifiedStateFromServer',
+                expectedRole: roleParam,
+                respRole: respRole || rawRespRole || 'unknown',
+                email: emailParam,
+              });
               return false;
             }
             if (roleParam === 'parent' && Array.isArray(rawData.parents) && rawData.parents.length === 1 && emailParam) {
               const pEm = String(rawData.parents[0]?.email || '').trim().toLowerCase();
               if (pEm && pEm !== emailParam) {
-                dispatchSessionResetEvent('parent', emailParam, userIdParam, 'account_mismatch');
+                console.warn('[AdorAuthBounce] owner_mismatch', {
+                  reasonCode: 'owner_mismatch',
+                  action: 'ignored_kept_active_session',
+                  source: 'pullUnifiedStateFromServer',
+                  expectedEmail: emailParam,
+                  responseEmail: pEm,
+                });
                 return false;
               }
             }
@@ -1710,8 +2098,7 @@ class CrossTabSyncManager {
         }
 
         const data = rawData;
-        this.consecutivePullFailures = 0;
-        this.nextAllowedPullAt = 0;
+        this.clearBackendTransientFailure();
         this.lastPullCompletedAt = Date.now();
 
         if (perfStart && typeof console !== 'undefined' && console.debug) {
@@ -1724,17 +2111,24 @@ class CrossTabSyncManager {
           this.hasInitialPullCompleted = true;
           const expRole: 'parent' | 'tutor' =
             data.role === 'parent' || roleParam === 'parent' ? 'parent' : 'tutor';
+          console.warn('[AdorAuthBounce] account_deleted', {
+            reasonCode: 'account_deleted',
+            source: 'pullUnifiedStateFromServer_payload',
+            role: expRole,
+            email: emailParam,
+            userId: userIdParam,
+          });
           dispatchAccountExpiredEvent(expRole, emailParam, userIdParam, true);
           return false;
         }
         if (data.sessionRevoked === true) {
-          this.hasInitialPullCompleted = true;
-          const expRole =
-            normalizeSessionRole(data.role || roleParam) ||
-            (roleParam === 'parent' ? 'parent' : 'tutor');
-          if (expRole === 'parent' || expRole === 'tutor' || expRole === 'admin') {
-            dispatchSessionResetEvent(expRole, emailParam, userIdParam, data.reason || 'session_revoked');
-          }
+          console.warn('[AdorAuthBounce] session_revoked', {
+            reasonCode: 'session_revoked',
+            action: 'ignored_kept_active_session',
+            source: 'pullUnifiedStateFromServer_payload',
+            role: roleParam,
+            reason: data.reason || 'session_revoked',
+          });
           return false;
         }
 
@@ -1752,16 +2146,20 @@ class CrossTabSyncManager {
         }
         this.applyAuthoritativeServerState(data, isFirstPull || force);
         return true;
-      } catch {
-        this.consecutivePullFailures = Math.min(this.consecutivePullFailures + 1, 5);
-        const backoffMs = Math.min(60000, 4000 * Math.pow(2, this.consecutivePullFailures - 1));
-        this.nextAllowedPullAt = Date.now() + backoffMs;
+      } catch (err) {
+        if (!abortController?.signal.aborted && !recordedTransientThisRun) {
+          const classified = classifyThrownFetchError(err);
+          this.recordBackendTransientFailure(classified.kind);
+        }
         return false;
       } finally {
         if (this.pullAbortController === abortController) {
           this.pullInFlight = false;
           this.inFlightPullPromise = null;
           this.inFlightPullKey = '';
+          this.inFlightPullRole = '';
+          this.inFlightPullStartedAt = 0;
+          this.inFlightPullManual = false;
           this.pullAbortController = null;
         }
       }
@@ -1825,23 +2223,37 @@ class CrossTabSyncManager {
       } catch {}
     }
 
-    // Never let a stale local tombstone hide an active server-confirmed tutor/parent whose approval/restoration timestamp is newer
+    // Never let a stale local tombstone hide an active server-confirmed tutor/parent whose approval/restoration/update timestamp is newer or whose email/uid differs from a recycled sequential ID tombstone
+    const persistedAccounts = getPersistedDeletedAccounts();
     const activeRecoveryIds: string[] = [];
     for (const pool of [data.tutors, data.tutorRegistrations, data.parents]) {
       if (!Array.isArray(pool)) continue;
       for (const rec of pool) {
-        if (!rec || typeof rec !== 'object' || rec.deletedAt || String(rec.status || '').toLowerCase() === 'deleted') {
+        if (!rec || typeof rec !== 'object' || isSoftDeletedOrArchivedRecord(rec)) {
           continue;
         }
         const recId = String(rec.id || '').trim();
         const recEmail = String(rec.email || '').trim().toLowerCase();
-        const recFreshTs = Math.max(Number(rec.restoredAt || 0), Number(rec.approvedAt || 0));
-        if (recFreshTs <= 0) continue;
-        if (recId && Number(this.deletedIds[recId] || 0) > 0 && recFreshTs > Number(this.deletedIds[recId] || 0)) {
-          activeRecoveryIds.push(recId);
+        const recFbUid = String(rec.firebaseUid || rec.authUid || '').trim();
+        const recFreshTs = Math.max(Number(rec.restoredAt || 0), Number(rec.approvedAt || 0), Number(rec.updatedAt || 0));
+        if (recId && Number(this.deletedIds[recId] || 0) > 0) {
+          const idEntry = persistedAccounts[`id:${recId.toLowerCase()}`];
+          const entryEmail = String(idEntry?.email || '').trim().toLowerCase();
+          const entryFbUid = String(idEntry?.firebaseUid || '').trim();
+          const boundToOtherDeletedUser =
+            Boolean(idEntry) &&
+            ((Boolean(recEmail && entryEmail) && entryEmail !== recEmail) ||
+              (Boolean(recFbUid && entryFbUid) && entryFbUid !== recFbUid));
+          const isEmailDeleted = Boolean(recEmail && (Number(this.deletedIds[recEmail] || 0) > 0 || persistedAccounts[recEmail]));
+          if (boundToOtherDeletedUser || (recFreshTs > Number(this.deletedIds[recId] || 0) && !isEmailDeleted)) {
+            activeRecoveryIds.push(recId);
+          }
         }
-        if (recEmail && Number(this.deletedIds[recEmail] || 0) > 0 && recFreshTs > Number(this.deletedIds[recEmail] || 0)) {
-          activeRecoveryIds.push(recEmail);
+        if (recEmail && Number(this.deletedIds[recEmail] || 0) > 0) {
+          const emFreshTs = Math.max(Number(rec.restoredAt || 0), Number(rec.approvedAt || 0));
+          if (emFreshTs > Number(this.deletedIds[recEmail] || 0)) {
+            activeRecoveryIds.push(recEmail);
+          }
         }
       }
     }
@@ -2110,6 +2522,9 @@ class CrossTabSyncManager {
     expectedEmail?: string
   ): Promise<boolean> {
     if (typeof window === 'undefined') return true;
+    if (this.isPageHidden() || this.isCircuitBreakerOpen() || Date.now() < this.nextAllowedPullAt) {
+      return true;
+    }
     const ident = resolveActiveTabSessionIdentity(expectedRole, expectedUserId, expectedEmail);
     const normRole = normalizeSessionRole(ident.role);
     if (!normRole || (!ident.userId && !ident.email && !ident.token)) {
@@ -2117,24 +2532,31 @@ class CrossTabSyncManager {
     }
 
     const { isWordPress, restUrl, ajaxUrl, headers } = getRestEndpoints();
-    const scopedHeaders = getScopedSessionHeaders(headers, normRole, ident.userId, ident.email);
-    const cb = Date.now();
-    const qs =
-      `role=${encodeURIComponent(normRole)}` +
-      (ident.userId ? `&userId=${encodeURIComponent(ident.userId)}` : '') +
-      (ident.email ? `&email=${encodeURIComponent(ident.email)}` : '') +
-      (ident.token ? `&token=${encodeURIComponent(ident.token)}` : '') +
-      `&_t=${cb}`;
+    const buildValidationTargets = () => {
+      const currentIdent = resolveActiveTabSessionIdentity(normRole, ident.userId, ident.email);
+      const scopedHeaders = getScopedSessionHeaders(headers, normRole, currentIdent.userId, currentIdent.email);
+      const cb = Date.now();
+      const qs =
+        `role=${encodeURIComponent(normRole)}` +
+        (currentIdent.userId ? `&userId=${encodeURIComponent(currentIdent.userId)}` : '') +
+        (currentIdent.email ? `&email=${encodeURIComponent(currentIdent.email)}` : '') +
+        (currentIdent.token ? `&token=${encodeURIComponent(currentIdent.token)}` : '') +
+        `&_t=${cb}`;
+      const urls = isWordPress
+        ? [
+            ...(ajaxUrl ? [`${ajaxUrl}${ajaxUrl.includes('?') ? '&' : '?'}action=ador_session&${qs}`] : []),
+            `${restUrl}session?${qs}`,
+          ]
+        : [`/api/auth/session?${qs}`, `${restUrl}session?${qs}`];
+      return { urls, scopedHeaders, currentIdent };
+    };
 
-    const targets = isWordPress
-      ? [
-          ...(ajaxUrl ? [`${ajaxUrl}${ajaxUrl.includes('?') ? '&' : '?'}action=ador_session&${qs}`] : []),
-          `${restUrl}session?${qs}`,
-        ]
-      : [`/api/auth/session?${qs}`, `${restUrl}session?${qs}`];
+    let { urls: targets, scopedHeaders, currentIdent } = buildValidationTargets();
+    let hasRefreshed403 = false;
 
-    for (const targetUrl of targets) {
-      const res = await fetchWithTimeoutSafe(
+    for (let idx = 0; idx < targets.length; idx += 1) {
+      const targetUrl = targets[idx];
+      const outcome = await fetchWithResilienceDetails(
         targetUrl,
         {
           method: 'GET',
@@ -2144,51 +2566,135 @@ class CrossTabSyncManager {
         },
         6500
       );
+      if (
+        outcome.errorKind === 'socket' ||
+        outcome.errorKind === 'aborted' ||
+        outcome.errorKind === 'rate_limit' ||
+        outcome.errorKind === 'server_error'
+      ) {
+        this.recordBackendTransientFailure(outcome.errorKind, outcome.retryAfterMs);
+        break;
+      }
+      const res = outcome.response;
       if (!res) continue;
 
       if (res.status === 401 || res.status === 403 || res.status === 410) {
         const errParsed = await res.json().catch(() => null);
         const errData = errParsed?.data && typeof errParsed.data === 'object' ? errParsed.data : errParsed;
         if (errData?.accountDeleted === true || res.status === 410) {
+          console.warn('[AdorAuthBounce] account_deleted', {
+            reasonCode: 'account_deleted',
+            source: 'revalidateActiveSession',
+            status: res.status,
+            role: normRole,
+            email: currentIdent.email,
+            userId: currentIdent.userId,
+          });
           if (normRole === 'parent' || normRole === 'tutor') {
-            dispatchAccountExpiredEvent(normRole, ident.email, ident.userId, true);
+            dispatchAccountExpiredEvent(normRole, currentIdent.email, currentIdent.userId, true);
           }
           return false;
         }
-        if (errData?.sessionRevoked === true || res.status === 401 || res.status === 403) {
-          dispatchSessionResetEvent(normRole, ident.email, ident.userId, errData?.error || errData?.reason);
-          return false;
+        const bounceCode = res.status === 401 ? 'sync_401' : 'sync_403';
+        if (!hasRefreshed403) {
+          hasRefreshed403 = true;
+          clearRoleSessionState(normRole);
+          clearAllRoleSessionTokens();
+          let refreshedUser: any = null;
+          try {
+            const liveRaw = safeStorage.getItem('ador_current_user');
+            if (liveRaw) {
+              const parsed = JSON.parse(liveRaw);
+              if (normalizeSessionRole(parsed?.role) === normRole) refreshedUser = parsed;
+            }
+          } catch {}
+          if (refreshedUser) {
+            console.warn(`[AdorAuthBounce] ${bounceCode}`, {
+              reasonCode: bounceCode,
+              action: 'refresh_stale_session_once',
+              source: 'revalidateActiveSession',
+              role: normRole,
+              userId: currentIdent.userId,
+              email: currentIdent.email,
+            });
+            const freshTok = writeRoleSessionState(refreshedUser, undefined, normRole, { forceNewToken: true });
+            await syncSessionToServer(refreshedUser, normRole, {
+              forceNewToken: true,
+              explicitToken: freshTok,
+            }).catch(() => {});
+            const rebuilt = buildValidationTargets();
+            targets = rebuilt.urls;
+            scopedHeaders = rebuilt.scopedHeaders;
+            currentIdent = rebuilt.currentIdent;
+            idx = -1;
+            continue;
+          }
         }
+        console.warn(`[AdorAuthBounce] ${bounceCode}`, {
+          reasonCode: bounceCode,
+          action: 'ignored_kept_active_session',
+          source: 'revalidateActiveSession',
+          role: normRole,
+          serverCode: errData?.code || errParsed?.code || '',
+          serverReason: errData?.reason || errData?.error || errParsed?.message || '',
+        });
+        continue;
       }
 
       if (!res.ok) continue;
+      this.clearBackendTransientFailure();
       const parsed = await res.json().catch(() => null);
       const data = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
       if (!data || typeof data !== 'object') continue;
 
       if (data.accountDeleted === true) {
+        console.warn('[AdorAuthBounce] account_deleted', {
+          reasonCode: 'account_deleted',
+          source: 'revalidateActiveSession_payload',
+          role: normRole,
+          email: ident.email,
+          userId: ident.userId,
+        });
         if (normRole === 'parent' || normRole === 'tutor') {
           dispatchAccountExpiredEvent(normRole, ident.email, ident.userId, true);
         }
         return false;
       }
       if (data.sessionRevoked === true) {
-        dispatchSessionResetEvent(normRole, ident.email, ident.userId, data.reason || 'session_revoked');
-        return false;
+        console.warn('[AdorAuthBounce] session_revoked', {
+          reasonCode: 'session_revoked',
+          action: 'ignored_kept_active_session',
+          source: 'revalidateActiveSession_payload',
+          role: normRole,
+          reason: data.reason || 'session_revoked',
+        });
+        return true;
       }
 
       const srvUser = data.session?.user;
       if (srvUser && typeof srvUser === 'object') {
+        const rawSrvRole = String(srvUser.role || '').trim().toLowerCase();
         const srvRole = normalizeSessionRole(srvUser.role);
         const srvEmail = String(srvUser.email || '').trim().toLowerCase();
         const srvId = String(srvUser.id || '').trim();
         if (
-          (srvRole && srvRole !== normRole) ||
+          !srvRole ||
+          rawSrvRole === 'guest' ||
+          srvRole !== normRole ||
           (ident.email && srvEmail && srvEmail !== ident.email) ||
           (ident.userId && srvId && !srvId.startsWith('AP') && !srvId.startsWith('AT') && srvId !== ident.userId)
         ) {
-          dispatchSessionResetEvent(normRole, ident.email, ident.userId, 'session_mismatch');
-          return false;
+          const mismatchCode = !srvRole || rawSrvRole === 'guest' ? 'guest_response' : 'owner_mismatch';
+          console.warn(`[AdorAuthBounce] ${mismatchCode}`, {
+            reasonCode: mismatchCode,
+            action: 'ignored_kept_active_session',
+            source: 'revalidateActiveSession',
+            expectedRole: normRole,
+            srvRole: srvRole || rawSrvRole || 'guest',
+            expectedEmail: ident.email,
+            srvEmail,
+          });
+          return true;
         }
         writeRoleSessionState(srvUser, data.session?.token || ident.token, data.session?.activeView || normRole);
       }
@@ -2488,7 +2994,7 @@ class CrossTabSyncManager {
           const payloadObj = resData?.data && typeof resData.data === 'object' ? resData.data : resData;
           if (
             (status === 401 || status === 403 || status === 410) &&
-            (payloadObj?.accountDeleted === true || status === 410 || payloadObj?.sessionRevoked === true)
+            (payloadObj?.accountDeleted === true || status === 410)
           ) {
             const mutIdent = resolveActiveTabSessionIdentity(
               payloadObj?.role || (this.activeDashboardRole !== 'guest' ? this.activeDashboardRole : undefined)
@@ -2496,14 +3002,28 @@ class CrossTabSyncManager {
             const activeEmail = mutIdent.email;
             const activeUid = mutIdent.userId;
             const activeRole = normalizeSessionRole(payloadObj?.role || mutIdent.role) || 'tutor';
-            if (payloadObj?.accountDeleted === true || status === 410) {
-              if (activeRole === 'parent' || activeRole === 'tutor') {
-                dispatchAccountExpiredEvent(activeRole, activeEmail, activeUid, true);
-              }
-              throw new Error(payloadObj?.error || 'Your account has been removed by an Administrator. Please register again.');
+            console.warn('[AdorAuthBounce] account_deleted', {
+              reasonCode: 'account_deleted',
+              source: 'commitStateMutationToServer',
+              status,
+              role: activeRole,
+              email: activeEmail,
+              userId: activeUid,
+            });
+            if (activeRole === 'parent' || activeRole === 'tutor') {
+              dispatchAccountExpiredEvent(activeRole, activeEmail, activeUid, true);
             }
-            dispatchSessionResetEvent(activeRole, activeEmail, activeUid, payloadObj?.error || payloadObj?.reason);
-            throw new Error(payloadObj?.error || 'Your active session changed or expired. Please sign in again.');
+            throw new Error(payloadObj?.error || 'Your account has been removed by an Administrator. Please register again.');
+          }
+          if (status === 401 || status === 403) {
+            const bounceCode = status === 401 ? 'sync_401' : 'sync_403';
+            console.warn(`[AdorAuthBounce] ${bounceCode}`, {
+              reasonCode: bounceCode,
+              action: 'kept_active_session',
+              source: 'commitStateMutationToServer',
+              url: candidate.url,
+              serverCode: resData?.code || payloadObj?.code || '',
+            });
           }
           const code = resData?.code || '';
           const serverMsg =
@@ -3136,12 +3656,18 @@ class CrossTabSyncManager {
     try {
       const { isWordPress, tutorInterviewUrl, ajaxUrl, headers } = getRestEndpoints();
       const roleForHeader = params.roleHint === 'tutor' ? 'tutor' : 'admin';
-      const scopedHeaders = getScopedSessionHeaders(headers, roleForHeader);
+      const scopedHeaders =
+        roleForHeader === 'tutor'
+          ? getScopedSessionHeaders(headers, roleForHeader, cleanId, cleanEmail)
+          : getScopedSessionHeaders(headers, roleForHeader);
       const now = Date.now();
       const bodyStr = JSON.stringify({
         _clientId: this.clientId,
         _sessionRole: roleForHeader,
-        _sessionToken: getRoleSessionToken(roleForHeader) || '',
+        _sessionToken:
+          (roleForHeader === 'tutor'
+            ? getRoleSessionToken(roleForHeader, cleanId, cleanEmail)
+            : getRoleSessionToken(roleForHeader)) || '',
         tutorId: cleanId,
         email: cleanEmail,
         ...(params.interviewRoomId !== undefined ? { interviewRoomId: params.interviewRoomId } : {}),
@@ -3282,12 +3808,24 @@ class CrossTabSyncManager {
     const roleForHeader: 'admin' | 'tutor' | 'parent' =
       params.roleHint === 'tutor' ? 'tutor' : params.roleHint === 'parent' ? 'parent' : 'admin';
     const roleSlot = readRoleSessionState(roleForHeader);
-    let sessToken = getRoleSessionToken(roleForHeader) || roleSlot?.token || '';
     const actorUser = roleSlot?.user || null;
+    const expectedActorId =
+      roleForHeader === 'tutor'
+        ? params.tutorId || actorUser?.id
+        : roleForHeader === 'parent'
+        ? params.parentId || actorUser?.id
+        : actorUser?.id;
+    const expectedActorEmail =
+      roleForHeader === 'tutor'
+        ? params.tutorEmail || actorUser?.email
+        : roleForHeader === 'parent'
+        ? params.parentEmail || actorUser?.email
+        : actorUser?.email;
+    let sessToken = getRoleSessionToken(roleForHeader, expectedActorId, expectedActorEmail) || '';
 
     if (!sessToken && actorUser) {
-      await syncSessionToServer(actorUser, roleForHeader).catch(() => {});
-      sessToken = getRoleSessionToken(roleForHeader) || '';
+      await syncSessionToServer(actorUser, roleForHeader, { forceNewToken: true }).catch(() => {});
+      sessToken = getRoleSessionToken(roleForHeader, expectedActorId, expectedActorEmail) || '';
     }
 
     const { isWordPress, webrtcSignalUrl, ajaxUrl, headers } = getRestEndpoints();
@@ -3704,12 +4242,16 @@ class CrossTabSyncManager {
     this.listeners.add(callback);
     if (
       typeof window !== 'undefined' &&
+      !this.isPageHidden() &&
+      this.isAuthenticatedDashboardSession() &&
+      !this.isCircuitBreakerOpen() &&
+      Date.now() >= this.nextAllowedPullAt &&
       this.activeMutations === 0 &&
       !this.pullInFlight &&
       this.hasInitialPullCompleted &&
       Date.now() - this.lastPullCompletedAt > 8000
     ) {
-      this.pullUnifiedStateFromServer(false);
+      void this.pullUnifiedStateFromServer(false);
     }
     return () => {
       this.listeners.delete(callback);
@@ -3872,7 +4414,7 @@ export async function syncCredentialsToServer(params: {
         ];
     for (let i = 0; i < credTargets.length; i += 1) {
       const targetUrl = credTargets[i];
-      const res = await fetchWithTimeoutSafe(
+      const outcome = await fetchWithResilienceDetails(
         targetUrl,
         {
           method: 'POST',
@@ -3884,7 +4426,19 @@ export async function syncCredentialsToServer(params: {
         },
         i === 0 ? 2200 : 1800
       );
-      if (res && res.ok) break;
+      if (
+        outcome.errorKind === 'socket' ||
+        outcome.errorKind === 'aborted' ||
+        outcome.errorKind === 'rate_limit' ||
+        outcome.errorKind === 'server_error'
+      ) {
+        syncManager.recordBackendTransientFailure(outcome.errorKind, outcome.retryAfterMs);
+        break;
+      }
+      if (outcome.response && outcome.response.ok) {
+        syncManager.clearBackendTransientFailure();
+        break;
+      }
     }
   } catch {
     // Offline fallback
@@ -3917,14 +4471,27 @@ export async function syncSessionToServer(
   const normRole = normalizeSessionRole(user.role);
   if (!normRole) return;
   const callEpoch = sessionMutationEpoch;
-  const seedToken = options?.explicitToken || (options?.forceNewToken ? undefined : getRoleSessionToken(normRole));
-  const token = writeRoleSessionState(
+  const userIdKey = String(user.id || '').trim();
+  const userEmailKey = String(user.email || '').trim().toLowerCase();
+  const binding = readTabSessionBinding();
+  const bindingEmail = String(binding?.email || '').trim().toLowerCase();
+  const bindingMismatch =
+    Boolean(binding) &&
+    (normalizeSessionRole(binding?.role) !== normRole ||
+      (userEmailKey && bindingEmail && bindingEmail !== userEmailKey) ||
+      (!userEmailKey && userIdKey && binding?.userId && binding.userId.toLowerCase() !== userIdKey.toLowerCase()));
+  if (bindingMismatch || options?.forceNewToken) {
+    clearAllRoleSessionTokens();
+  }
+  const seedToken =
+    options?.explicitToken || (options?.forceNewToken ? undefined : getRoleSessionToken(normRole, userIdKey, userEmailKey));
+  let activeToken = writeRoleSessionState(
     user,
     seedToken,
     activeView || normRole,
     options?.forceNewToken ? { forceNewToken: true } : undefined
   );
-  const syncKey = `${token}|${normRole}|${String(user.id || '').trim()}|${String(user.email || '').trim().toLowerCase()}|${activeView || normRole}`;
+  const syncKey = `${activeToken}|${normRole}|${userIdKey}|${userEmailKey}|${activeView || normRole}`;
   if (inFlightSessionSyncPromise && inFlightSessionSyncKey === syncKey) {
     return inFlightSessionSyncPromise;
   }
@@ -3934,16 +4501,21 @@ export async function syncSessionToServer(
   const runSync = (async () => {
     try {
       const { isWordPress, restUrl, ajaxUrl, headers } = getRestEndpoints();
-      const scopedHeaders = getScopedSessionHeaders(headers, normRole, String(user.id || ''), String(user.email || ''));
+      const buildPayloadAndHeaders = (tok: string) => {
+        const hdrs = getScopedSessionHeaders(headers, normRole, userIdKey, userEmailKey);
+        if (tok) hdrs['X-Ador-Session-Token'] = tok;
+        const payload = JSON.stringify({
+          token: tok,
+          role: normRole,
+          userId: userIdKey,
+          email: userEmailKey,
+          user,
+          activeView: activeView || normRole,
+        });
+        return { hdrs, payload };
+      };
+      let { hdrs: scopedHeaders, payload: body } = buildPayloadAndHeaders(activeToken);
       const cb = Date.now();
-      const body = JSON.stringify({
-        token,
-        role: normRole,
-        userId: String(user.id || '').trim(),
-        email: String(user.email || '').trim().toLowerCase(),
-        user,
-        activeView: activeView || normRole,
-      });
       const sessionTargets = isWordPress
         ? [
             ...(ajaxUrl ? [`${ajaxUrl}${ajaxUrl.includes('?') ? '&' : '?'}action=ador_session&_t=${cb}`] : []),
@@ -3953,6 +4525,7 @@ export async function syncSessionToServer(
             `/api/auth/session?_t=${cb}`,
             `${restUrl}session?_t=${cb}`,
           ];
+      let retried403 = false;
       for (let i = 0; i < sessionTargets.length; i += 1) {
         if (sessionMutationEpoch !== callEpoch) return;
         const targetUrl = sessionTargets[i];
@@ -3968,6 +4541,16 @@ export async function syncSessionToServer(
           },
           i === 0 ? 2200 : 1800
         );
+        if (res && res.status === 403 && !retried403) {
+          retried403 = true;
+          clearAllRoleSessionTokens();
+          activeToken = writeRoleSessionState(user, undefined, activeView || normRole, { forceNewToken: true });
+          const refreshed = buildPayloadAndHeaders(activeToken);
+          scopedHeaders = refreshed.hdrs;
+          body = refreshed.payload;
+          i = -1;
+          continue;
+        }
         if (res && res.ok) {
           const parsed = await res.json().catch(() => null);
           const resData = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
@@ -3999,11 +4582,12 @@ export async function clearSessionOnServer(roleHint?: string, userIdHint?: strin
   if (typeof window === 'undefined') return;
   const resolved = resolveActiveTabSessionIdentity(roleHint, userIdHint, emailHint);
   const normRole = normalizeSessionRole(roleHint || resolved.role) || '';
-  const token = normRole ? getRoleSessionToken(normRole) : resolved.token;
+  const token = normRole ? getRoleSessionToken(normRole, resolved.userId, resolved.email) : resolved.token;
 
   if (normRole) {
     clearRoleSessionState(normRole);
   }
+  clearAllRoleSessionTokens();
   safeStorage.removeItem('ador_auth_session_token');
   safeStorage.removeItem('ador_current_user');
   try {
@@ -4057,8 +4641,10 @@ export interface DeletedAccountEntry {
   role: 'parent' | 'tutor';
   email?: string;
   id?: string;
+  firebaseUid?: string;
   emails?: string[];
   ids?: string[];
+  firebaseUids?: string[];
   deletedAt: number;
 }
 
@@ -4120,17 +4706,25 @@ export function clearPersistedDeletedAccounts(keysOrIds: string[]): void {
   for (const [k, entry] of Object.entries(map)) {
     const kLow = k.toLowerCase();
     const idKey = kLow.startsWith('id:') ? kLow.slice(3) : '';
+    const uidKey = kLow.startsWith('uid:') ? kLow.slice(4) : '';
     const entryEmail = String(entry?.email || '').trim().toLowerCase();
     const entryId = String(entry?.id || '').trim().toLowerCase();
+    const entryFbUid = String(entry?.firebaseUid || '').trim().toLowerCase();
     const entryEmails = Array.isArray(entry?.emails)
       ? entry.emails.map((e) => String(e || '').trim().toLowerCase())
+      : [];
+    const entryFbUids = Array.isArray(entry?.firebaseUids)
+      ? entry.firebaseUids.map((u) => String(u || '').trim().toLowerCase())
       : [];
     if (
       targets.has(kLow) ||
       (idKey && targets.has(idKey)) ||
+      (uidKey && targets.has(uidKey)) ||
       (entryEmail && targets.has(entryEmail)) ||
       (entryId && targets.has(entryId)) ||
-      entryEmails.some((em) => targets.has(em))
+      (entryFbUid && targets.has(entryFbUid)) ||
+      entryEmails.some((em) => targets.has(em)) ||
+      entryFbUids.some((u) => targets.has(u))
     ) {
       delete map[k];
       changed = true;
@@ -4148,34 +4742,64 @@ export function clearPersistedDeletedAccounts(keysOrIds: string[]): void {
 export function findDeletedAccountEntry(
   role: 'parent' | 'tutor' | '',
   id?: string,
-  email?: string
+  email?: string,
+  firebaseUid?: string
 ): DeletedAccountEntry | null {
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanId = String(id || '').trim().toLowerCase();
-  if (!cleanEmail && !cleanId) return null;
+  const cleanFbUid = String(firebaseUid || '').trim().toLowerCase();
+  if (!cleanEmail && !cleanId && !cleanFbUid) return null;
   const map = getPersistedDeletedAccounts();
-  const matchesRoleAndEmail = (entry?: DeletedAccountEntry | null): boolean => {
+  const matchesRoleAndIdentity = (entry?: DeletedAccountEntry | null, matchedByUid = false): boolean => {
     if (!entry || (role && entry.role !== role)) return false;
+    const entryEmail = String(entry.email || '').trim().toLowerCase();
+    const entryEmails = Array.isArray(entry.emails)
+      ? entry.emails.map((e) => String(e || '').trim().toLowerCase())
+      : [];
+    const entryFbUid = String(entry.firebaseUid || '').trim().toLowerCase();
+    const entryFbUids = Array.isArray(entry.firebaseUids)
+      ? entry.firebaseUids.map((u) => String(u || '').trim().toLowerCase())
+      : [];
+
+    if (cleanFbUid && (entryFbUid || entryFbUids.length > 0)) {
+      const uidMatched = entryFbUid === cleanFbUid || entryFbUids.includes(cleanFbUid);
+      if (!uidMatched) return false;
+    }
     if (cleanEmail) {
-      const entryEmail = String(entry.email || '').trim().toLowerCase();
-      const entryEmails = Array.isArray(entry.emails)
-        ? entry.emails.map((e) => String(e || '').trim().toLowerCase())
-        : [];
-      if (entryEmail && entryEmail !== cleanEmail && !entryEmails.includes(cleanEmail)) {
+      const emailMatched = entryEmail === cleanEmail || entryEmails.includes(cleanEmail);
+      // Never match an id:-only tombstone to an active user when entry has no matching email
+      if (!matchedByUid && !emailMatched) {
+        return false;
+      }
+      if ((entryEmail || entryEmails.length > 0) && !emailMatched) {
         return false;
       }
     }
     return true;
   };
 
-  if (cleanEmail && matchesRoleAndEmail(map[cleanEmail])) {
+  if (cleanFbUid && matchesRoleAndIdentity(map[`uid:${cleanFbUid}`], true)) {
+    return map[`uid:${cleanFbUid}`];
+  }
+  if (cleanEmail && matchesRoleAndIdentity(map[cleanEmail])) {
     return map[cleanEmail];
   }
-  if (cleanId && matchesRoleAndEmail(map[`id:${cleanId}`])) {
+  if (cleanId && matchesRoleAndIdentity(map[`id:${cleanId}`])) {
     return map[`id:${cleanId}`];
   }
   for (const entry of Object.values(map)) {
-    if (!matchesRoleAndEmail(entry)) continue;
+    const entryFbUid = String(entry?.firebaseUid || '').trim().toLowerCase();
+    const entryFbUids = Array.isArray(entry?.firebaseUids)
+      ? entry.firebaseUids.map((u) => String(u || '').trim().toLowerCase())
+      : [];
+    if (
+      cleanFbUid &&
+      (entryFbUid === cleanFbUid || entryFbUids.includes(cleanFbUid)) &&
+      matchesRoleAndIdentity(entry, true)
+    ) {
+      return entry;
+    }
+    if (!matchesRoleAndIdentity(entry)) continue;
     if (
       cleanEmail &&
       (String(entry.email || '').trim().toLowerCase() === cleanEmail ||
@@ -4186,6 +4810,7 @@ export function findDeletedAccountEntry(
     }
     if (
       !cleanEmail &&
+      !cleanFbUid &&
       cleanId &&
       (String(entry.id || '').trim().toLowerCase() === cleanId ||
         (Array.isArray(entry.ids) &&
@@ -4255,6 +4880,13 @@ export function dispatchSessionResetEvent(
         (window as any).ADOR_WP_CONFIG.restUrl ||
         (window as any).ADOR_WP_CONFIG.nonce)
   );
+  const reasonCode = reason || 'session_revoked';
+  console.warn(`[AdorAuthBounce] ${reasonCode}`, {
+    reasonCode,
+    role,
+    email: cleanEmail || undefined,
+    userId: cleanUserId || undefined,
+  });
   syncManager.resetCachesForSessionChange();
   clearRoleSessionState(role);
   clearSessionOnServer(role, cleanUserId, cleanEmail).catch(() => {});
@@ -4272,7 +4904,7 @@ export function dispatchSessionResetEvent(
           role,
           email: cleanEmail || undefined,
           userId: cleanUserId || undefined,
-          reason: reason || 'session_revoked',
+          reason: reasonCode,
         },
       })
     );
@@ -4288,6 +4920,13 @@ export function dispatchAccountExpiredEvent(
   if (typeof window === 'undefined') return;
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanUserId = String(userId || '').trim();
+  console.warn('[AdorAuthBounce] account_deleted', {
+    reasonCode: 'account_deleted',
+    role,
+    email: cleanEmail || undefined,
+    userId: cleanUserId || undefined,
+    confirmedByServer,
+  });
   if (confirmedByServer) {
     const entryRecord: Record<string, DeletedAccountEntry> = {};
     if (cleanEmail) {
@@ -4325,109 +4964,195 @@ export function dispatchAccountExpiredEvent(
   } catch {}
 }
 
-/**
- * Fetches the authoritative credential record from the unified server database
- * before verifying sign-in so mobile and desktop never diverge.
- */
-export async function fetchServerCredential(email: string): Promise<{
+type ServerCredentialResult = {
   email: string;
   password: string;
   role: string;
   name?: string;
+  firebaseUid?: string;
   accountDeleted?: boolean;
   reason?: string;
   deletedAt?: number;
   timedOut?: boolean;
-} | null> {
+  connectionError?: boolean;
+  retryAfterMs?: number;
+};
+
+let credFailureCount = 0;
+let credNextAllowedAt = 0;
+let credCircuitOpenUntil = 0;
+const inFlightCredentialLookups = new Map<string, Promise<ServerCredentialResult | null>>();
+
+export function resetCredentialAndSyncCircuitBreaker(): void {
+  credFailureCount = 0;
+  credNextAllowedAt = 0;
+  credCircuitOpenUntil = 0;
+  syncManager.resetCircuitBreaker();
+}
+
+/**
+ * Fetches the authoritative credential record from the unified server database
+ * strictly during user-submitted sign-in / authenticated password verification.
+ * Never fires on input typing or unauthenticated email-only lookups.
+ */
+export async function fetchServerCredential(
+  email: string,
+  options?: { userInitiatedSubmit?: boolean; manualRetry?: boolean }
+): Promise<ServerCredentialResult | null> {
   const cleanEmail = String(email || '').trim().toLowerCase();
   if (!cleanEmail) return null;
 
-  let anyTimedOut = false;
-  let receivedDefinitiveResponse = false;
-
-  try {
-    const { isWordPress, credUrl, ajaxUrl, headers } = getRestEndpoints();
-    const cb = Date.now();
-    const credTargets = isWordPress
-      ? [
-          ...(ajaxUrl
-            ? [
-                `${ajaxUrl}${ajaxUrl.includes('?') ? '&' : '?'}action=ador_credentials&email=${encodeURIComponent(cleanEmail)}&_t=${cb}`,
-              ]
-            : []),
-          `${credUrl}${credUrl.includes('?') ? '&' : '?'}email=${encodeURIComponent(cleanEmail)}&_t=${cb}`,
-        ]
-      : [
-          `/api/auth/credentials?email=${encodeURIComponent(cleanEmail)}&_t=${cb}`,
-          `${credUrl}${credUrl.includes('?') ? '&' : '?'}email=${encodeURIComponent(cleanEmail)}&_t=${cb}`,
-        ];
-
-    for (let i = 0; i < credTargets.length; i += 1) {
-      const targetUrl = credTargets[i];
-      const res = await fetchWithTimeoutSafe(
-        targetUrl,
-        {
-          method: 'GET',
-          headers,
-          cache: 'no-store',
-          credentials: 'same-origin',
-        },
-        i === 0 ? 6500 : 5500
-      );
-      if (!res) {
-        anyTimedOut = true;
-        continue;
-      }
-      if (res.ok) {
-        receivedDefinitiveResponse = true;
-        const parsed = await res.json().catch(() => null);
-        const data = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
-        if (data?.accountDeleted === true) {
-          const delRole: 'parent' | 'tutor' = data.role === 'parent' ? 'parent' : 'tutor';
-          const delAt = Number(data.deletedAt || Date.now());
-          recordPersistedDeletedAccounts({
-            [cleanEmail]: { role: delRole, email: cleanEmail, deletedAt: delAt },
-          });
-          try {
-            localStorage.removeItem(`ador_password_${cleanEmail}`);
-            localStorage.removeItem(`ador_user_role_${cleanEmail}`);
-          } catch {}
-          return {
-            email: cleanEmail,
-            password: '',
-            role: delRole,
-            accountDeleted: true,
-            reason: data.reason || 'account_removed',
-            deletedAt: delAt,
-          };
-        }
-        if (data?.credential && typeof data.credential.password === 'string') {
-          try {
-            localStorage.setItem(`ador_password_${cleanEmail}`, data.credential.password);
-            if (data.credential.role) {
-              localStorage.setItem(`ador_user_role_${cleanEmail}`, data.credential.role);
-            }
-          } catch {
-            // Ignore
-          }
-          return data.credential;
-        }
-        // Definitive response saying no credential record for this email on this endpoint
-        if (data && data.credential === null) {
-          continue;
-        }
-      }
+  // Hard guard: never execute ador_credentials for typing or unauthenticated email lookups
+  if (!options?.userInitiatedSubmit) {
+    const activeIdent = resolveActiveTabSessionIdentity();
+    if (!activeIdent.role || activeIdent.role === 'guest' || !activeIdent.token) {
+      return null;
     }
-  } catch {
-    anyTimedOut = true;
   }
-  if (anyTimedOut && !receivedDefinitiveResponse) {
+
+  if (options?.manualRetry) {
+    resetCredentialAndSyncCircuitBreaker();
+  }
+
+  const now = Date.now();
+  if (!options?.manualRetry && (now < credCircuitOpenUntil || now < credNextAllowedAt)) {
     return {
       email: cleanEmail,
       password: '',
       role: '',
       timedOut: true,
+      connectionError: true,
+      retryAfterMs: Math.max(credCircuitOpenUntil, credNextAllowedAt) - now,
     };
   }
-  return null;
+
+  const existing = inFlightCredentialLookups.get(cleanEmail);
+  if (existing) return existing;
+
+  const lookupPromise = (async (): Promise<ServerCredentialResult | null> => {
+    let anyConnectionFailure = false;
+    let receivedDefinitiveResponse = false;
+
+    try {
+      const { isWordPress, credUrl, ajaxUrl, headers } = getRestEndpoints();
+      const cb = Date.now();
+      const credTargets = isWordPress
+        ? [
+            ...(ajaxUrl
+              ? [
+                  `${ajaxUrl}${ajaxUrl.includes('?') ? '&' : '?'}action=ador_credentials&email=${encodeURIComponent(cleanEmail)}&_t=${cb}`,
+                ]
+              : []),
+            `${credUrl}${credUrl.includes('?') ? '&' : '?'}email=${encodeURIComponent(cleanEmail)}&_t=${cb}`,
+          ]
+        : [
+            `/api/auth/credentials?email=${encodeURIComponent(cleanEmail)}&_t=${cb}`,
+            `${credUrl}${credUrl.includes('?') ? '&' : '?'}email=${encodeURIComponent(cleanEmail)}&_t=${cb}`,
+          ];
+
+      for (let i = 0; i < credTargets.length; i += 1) {
+        const targetUrl = credTargets[i];
+        const outcome = await fetchWithResilienceDetails(
+          targetUrl,
+          {
+            method: 'GET',
+            headers,
+            cache: 'no-store',
+            credentials: 'same-origin',
+          },
+          i === 0 ? 6500 : 5500
+        );
+        if (
+          outcome.errorKind === 'socket' ||
+          outcome.errorKind === 'aborted' ||
+          outcome.errorKind === 'rate_limit' ||
+          outcome.errorKind === 'server_error'
+        ) {
+          anyConnectionFailure = true;
+          credFailureCount = Math.min(credFailureCount + 1, 6);
+          const expMs = Math.min(60_000, 3000 * Math.pow(2, credFailureCount - 1));
+          const waitMs =
+            outcome.errorKind === 'rate_limit'
+              ? Math.max(expMs, outcome.retryAfterMs || 20_000)
+              : expMs;
+          credNextAllowedAt = Date.now() + waitMs;
+          if (outcome.errorKind === 'rate_limit' || credFailureCount >= 2) {
+            credCircuitOpenUntil = Math.max(credCircuitOpenUntil, Date.now() + Math.max(waitMs, 20_000));
+          }
+          syncManager.recordBackendTransientFailure(outcome.errorKind, outcome.retryAfterMs);
+          // Do not cascade to secondary endpoint on socket drops / aborts / 429 / 5xx
+          break;
+        }
+        const res = outcome.response;
+        if (!res) {
+          anyConnectionFailure = true;
+          break;
+        }
+        if (res.ok) {
+          credFailureCount = 0;
+          credNextAllowedAt = 0;
+          credCircuitOpenUntil = 0;
+          syncManager.clearBackendTransientFailure();
+          receivedDefinitiveResponse = true;
+          const parsed = await res.json().catch(() => null);
+          const data = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+          if (data?.accountDeleted === true) {
+            const delRole: 'parent' | 'tutor' = data.role === 'parent' ? 'parent' : 'tutor';
+            const delAt = Number(data.deletedAt || Date.now());
+            recordPersistedDeletedAccounts({
+              [cleanEmail]: { role: delRole, email: cleanEmail, deletedAt: delAt },
+            });
+            try {
+              localStorage.removeItem(`ador_password_${cleanEmail}`);
+              localStorage.removeItem(`ador_user_role_${cleanEmail}`);
+            } catch {}
+            return {
+              email: cleanEmail,
+              password: '',
+              role: delRole,
+              accountDeleted: true,
+              reason: data.reason || 'account_removed',
+              deletedAt: delAt,
+            };
+          }
+          if (data?.credential && typeof data.credential.password === 'string') {
+            try {
+              localStorage.setItem(`ador_password_${cleanEmail}`, data.credential.password);
+              if (data.credential.role) {
+                localStorage.setItem(`ador_user_role_${cleanEmail}`, data.credential.role);
+              }
+            } catch {
+              // Ignore
+            }
+            return data.credential;
+          }
+          // Definitive response saying no credential record for this email on this endpoint
+          if (data && data.credential === null) {
+            continue;
+          }
+        }
+      }
+    } catch {
+      anyConnectionFailure = true;
+    }
+    if (anyConnectionFailure && !receivedDefinitiveResponse) {
+      return {
+        email: cleanEmail,
+        password: '',
+        role: '',
+        timedOut: true,
+        connectionError: true,
+      };
+    }
+    return null;
+  })();
+
+  inFlightCredentialLookups.set(cleanEmail, lookupPromise);
+  try {
+    return await lookupPromise;
+  } finally {
+    if (inFlightCredentialLookups.get(cleanEmail) === lookupPromise) {
+      inFlightCredentialLookups.delete(cleanEmail);
+    }
+  }
 }

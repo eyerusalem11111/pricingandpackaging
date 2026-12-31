@@ -13,7 +13,7 @@ const pluginSlug = 'ador-tutorial-portal';
 const pluginDir = path.join(rootDir, pluginSlug);
 const targetZip = path.join(publicDir, 'ador-tutorial-portal.zip');
 const distZip = path.join(distDir, 'ador-tutorial-portal.zip');
-const PLUGIN_VERSION = '9.9.101';
+const PLUGIN_VERSION = '9.9.104';
 
 const EXCLUDED_FILES = new Set([
   'download.html',

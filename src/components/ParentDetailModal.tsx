@@ -7,15 +7,21 @@ import {
   Eye,
   FileText,
   GraduationCap,
+  Layers,
   Pencil,
   Trash2,
   User,
   X,
 } from 'lucide-react';
-import type { ParentRegistration19, SupportedLanguage } from '../types';
+import type {
+  ParentRegistration19,
+  PricingCatalogConfig,
+  SupportedLanguage,
+} from '../types';
 import { getRegisteredParentsTranslations } from '../data/registeredParentsTranslations';
 import { getAdminHeaderTranslations } from '../data/adminHeaderTranslations';
 import { getParentStep3Translations } from '../data/parentStep3Translations';
+import { getParentPdfAndSwitchTranslations } from '../data/parentPdfAndSwitchTranslations';
 import {
   getLocalizedPersonName,
   getLocalizedStatusPill,
@@ -29,6 +35,7 @@ import {
   resolvePreferredContactTime,
   revokeParentPdfBlobUrl,
 } from '../utils/parentDetailsPdf';
+import { resolveParentPackageSummary } from '../utils/parentPackageSummary';
 import { UserAvatar } from './UserAvatar';
 
 export interface ParentDetailModalProps {
@@ -36,6 +43,7 @@ export interface ParentDetailModalProps {
   parent: ParentRegistration19 | null;
   rowIndex?: number;
   language: SupportedLanguage;
+  pricingCatalog?: PricingCatalogConfig | null;
   onClose: () => void;
   onEdit: (parent: ParentRegistration19) => void;
   onDelete: (parent: ParentRegistration19) => void;
@@ -48,6 +56,7 @@ export const ParentDetailModal: React.FC<ParentDetailModalProps> = ({
   parent,
   rowIndex,
   language,
+  pricingCatalog,
   onClose,
   onEdit,
   onDelete,
@@ -56,6 +65,7 @@ export const ParentDetailModal: React.FC<ParentDetailModalProps> = ({
 }) => {
   const tr = getRegisteredParentsTranslations(language);
   const step3Tr = getParentStep3Translations(language);
+  const pdfTr = useMemo(() => getParentPdfAndSwitchTranslations(language), [language]);
   const [showInlinePdf, setShowInlinePdf] = useState(false);
   const [pdfPreviewState, setPdfPreviewState] = useState<{ url: string; fileName: string } | null>(
     null
@@ -74,6 +84,11 @@ export const ParentDetailModal: React.FC<ParentDetailModalProps> = ({
   const currSummary = useMemo(
     () => (parent ? resolveParentCurriculumSummary(parent as any, language) : null),
     [parent, language]
+  );
+
+  const pkgSummary = useMemo(
+    () => (parent ? resolveParentPackageSummary(parent as any, language, pricingCatalog) : null),
+    [parent, language, pricingCatalog]
   );
 
   // Clean up inline PDF preview whenever parent changes or modal closes
@@ -107,7 +122,7 @@ export const ParentDetailModal: React.FC<ParentDetailModalProps> = ({
 
   const localizeVal = (v: string) => (!v || v === 'Not specified' ? tr.notSpecified : v);
 
-  const handleToggleInlinePdf = () => {
+  const handleToggleInlinePdf = async () => {
     if (onViewPdf && !showInlinePdf) {
       // Allow opening inline right here for quick inspection
     }
@@ -117,13 +132,19 @@ export const ParentDetailModal: React.FC<ParentDetailModalProps> = ({
       setPdfPreviewState(null);
       return;
     }
-    const fresh = createFreshParentPdfBlobUrl(parent as any, rowIndex);
+    const fresh = await createFreshParentPdfBlobUrl(parent as any, rowIndex, {
+      language,
+      pricingCatalog,
+    });
     setPdfPreviewState(fresh);
     setShowInlinePdf(true);
   };
 
-  const handleDownloadPdf = () => {
-    const res = downloadParentRegistrationPdf(parent as any, rowIndex);
+  const handleDownloadPdf = async () => {
+    const res = await downloadParentRegistrationPdf(parent as any, rowIndex, {
+      language,
+      pricingCatalog,
+    });
     if (res.ok) {
       onToast?.('success', tr.pdfGeneratedToast);
     } else {
@@ -403,6 +424,60 @@ export const ParentDetailModal: React.FC<ParentDetailModalProps> = ({
               <DetailField label={tr.notesLabel} value={localizeVal(norm.additionalNotes)} full />
             </div>
           </section>
+
+          {/* Section 5: Selected Service Package & Pricing Policy */}
+          {pkgSummary && (
+            <section className="space-y-2.5">
+              <div className="flex items-center gap-2 border-b-2 border-[#004AAD] pb-1.5 font-black text-sm">
+                <Layers className="w-4 h-4" />
+                <span>{pdfTr.pdfSection5PackageTitle}</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <DetailField
+                  label={pdfTr.pdfSelectedPackageLabel}
+                  value={pkgSummary.selectedPackageTitle}
+                  bdi
+                />
+                <DetailField
+                  label={pdfTr.pdfServiceCategoryLabel}
+                  value={pkgSummary.serviceCategoryLabel}
+                  bdi
+                />
+                <DetailField
+                  label={pdfTr.pdfCurriculumLevelLabel}
+                  value={pkgSummary.curriculumLevelCombined}
+                  bdi
+                />
+                <DetailField
+                  label={pdfTr.pdfQuotedFeeLabel}
+                  value={pkgSummary.quotedFeeFormatted}
+                  bdi
+                />
+                <DetailField
+                  label={pdfTr.pdfPaymentRoutingLabel}
+                  value={pkgSummary.paymentRouting}
+                  bdi
+                />
+                <DetailField
+                  label={pdfTr.pdfReplacementPolicyLabel}
+                  value={pkgSummary.replacementPolicy}
+                  bdi
+                />
+                <DetailField
+                  label={pdfTr.pdfBillingUnitNoteLabel}
+                  value={pkgSummary.billingUnitConfirmationNote}
+                  bdi
+                  full
+                />
+                <DetailField
+                  label={pdfTr.pdfSwitchRequestStatusLabel}
+                  value={pkgSummary.latestSwitchStatusLabel}
+                  bdi
+                  full
+                />
+              </div>
+            </section>
+          )}
         </div>
 
         {/* Footer */}

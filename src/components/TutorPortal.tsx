@@ -64,6 +64,7 @@ import {
   writeOwnerScopedSnapshot,
   getPersistedDeletedIds,
   isRecordDeletedByMap,
+  isSoftDeletedOrArchivedRecord,
 } from '../utils/safeStorage';
 import { compressFileToDataUrl } from '../utils/imageCompressor';
 import { getCachedVaultRecord, resolveVaultDataUrlAsync, saveFileRecordToVault, uploadBinaryFileToServer, createSessionPreviewUrl } from '../utils/documentVaultDb';
@@ -621,16 +622,26 @@ export const TutorPortal: React.FC<TutorPortalProps> = ({
   const [selectedReportForPdf, setSelectedReportForPdf] = useState<MonthlyReport | null>(null);
 
   const currentTutorRegistration = useMemo(() => {
+    const deletedMap = getPersistedDeletedIds();
     const emailNorm = String(tutor.email || '').trim().toLowerCase();
-    return (
-      tutorRegistrations.find((r) => {
-        if (!r) return false;
-        const rEmail = String(r.email || '').trim().toLowerCase();
-        if (emailNorm) return rEmail === emailNorm;
-        return r.id === tutor.id;
-      }) || null
+    const fbUid = String((tutor as any).firebaseUid || '').trim();
+    const activeRegs = tutorRegistrations.filter(
+      (r) => Boolean(r) && !isSoftDeletedOrArchivedRecord(r) && !isRecordDeletedByMap(r, deletedMap)
     );
-  }, [tutorRegistrations, tutor.id, tutor.email]);
+    if (fbUid) {
+      const byUid = activeRegs.find((r: any) => {
+        const rUid = String(r?.firebaseUid || r?.authUid || '').trim();
+        if (!rUid || rUid !== fbUid) return false;
+        const rEmail = String(r?.email || '').trim().toLowerCase();
+        return !emailNorm || !rEmail || rEmail === emailNorm;
+      });
+      if (byUid) return byUid;
+    }
+    if (emailNorm) {
+      return activeRegs.find((r) => String(r.email || '').trim().toLowerCase() === emailNorm) || null;
+    }
+    return activeRegs.find((r) => r.id === tutor.id) || null;
+  }, [tutorRegistrations, tutor.id, tutor.email, (tutor as any).firebaseUid]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -647,11 +658,16 @@ export const TutorPortal: React.FC<TutorPortalProps> = ({
         let updatedRegs: any[] | undefined;
         let mutatedTutor: any = null;
         let mutatedReg: any = null;
+        const tutorFbUid = String((tutor as any).firebaseUid || '').trim();
         const matchesTutor = (rec: any) => {
-          if (!rec) return false;
+          if (!rec || isSoftDeletedOrArchivedRecord(rec)) return false;
+          const recUid = String(rec.firebaseUid || rec.authUid || '').trim();
           const recEm = String(rec.email || '').trim().toLowerCase();
+          if (tutorFbUid && recUid && recUid === tutorFbUid) {
+            return !normalizedTutorEmail || !recEm || recEm === normalizedTutorEmail;
+          }
           if (normalizedTutorEmail && recEm) return recEm === normalizedTutorEmail;
-          return rec.id === tutor.id;
+          return !normalizedTutorEmail && rec.id === tutor.id;
         };
 
         const rawTutors = safeStorage.getItem('ador_tutors');

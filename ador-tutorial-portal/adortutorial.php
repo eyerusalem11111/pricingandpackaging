@@ -3,7 +3,7 @@
  * Plugin Name:       Ador Tutorial & Educational Support Portal
  * Plugin URI:        https://adortutorial.com
  * Description:       Official WordPress Plugin for Ador Tutorial & Educational Support Service (አዶር አስጠኚ እና የትምህርት ድጋፍ አገልግሎት). Provides the full 11-language localized platform, single unified sticky header, strict #004AAD & #FFFFFF two-tone Light/Dark contrast, Mozilla Observatory Grade A+ CSP, Parent Portal, Tutor Operational Workspace, and Executive Admin Console with Instant 0ms Optimistic UI & Genuine Document Vault CRUD.
- * Version:           9.9.101
+ * Version:           9.9.104
  * Requires at least: 5.0
  * Requires PHP:      7.2
  * Author:            Ador Tutorial Center
@@ -22,13 +22,13 @@ if ( defined( 'ADOR_PORTAL_LOADED' ) ) {
 define( 'ADOR_PORTAL_LOADED', true );
 
 if ( ! defined( 'ADOR_PORTAL_VERSION' ) ) {
-	define( 'ADOR_PORTAL_VERSION', '9.9.101' );
+	define( 'ADOR_PORTAL_VERSION', '9.9.104' );
 }
 if ( ! defined( 'ADOR_PORTAL_ENTRY_JS' ) ) {
-	define( 'ADOR_PORTAL_ENTRY_JS', 'index-BeOiKQ0i.js' );
+	define( 'ADOR_PORTAL_ENTRY_JS', 'index-gv_ixBJ8.js' );
 }
 if ( ! defined( 'ADOR_PORTAL_ENTRY_CSS' ) ) {
-	define( 'ADOR_PORTAL_ENTRY_CSS', 'index-CEKxGufl.css' );
+	define( 'ADOR_PORTAL_ENTRY_CSS', 'index-B2FYtzep.css' );
 }
 if ( ! defined( 'ADOR_PORTAL_DIR' ) ) {
 	define( 'ADOR_PORTAL_DIR', plugin_dir_path( __FILE__ ) );
@@ -348,13 +348,16 @@ class Ador_Tutorial_Portal_Plugin {
 	}
 
 	private function get_active_gateway_route_from_request() {
-		if ( function_exists( 'get_query_var' ) ) {
+		global $wp_query;
+		if ( ! ( $wp_query instanceof WP_Query ) ) {
+			// Skip get_query_var() when $wp_query is null/uninitialized (e.g. wp_die() error paths).
+		} elseif ( function_exists( 'get_query_var' ) ) {
 			$qv = $this->normalize_gateway_route_slug( get_query_var( 'ador_gateway_route', '' ) );
 			if ( '' !== $qv ) {
 				return $qv;
 			}
 		}
-		if ( isset( $_GET['ador_gateway_route'] ) ) {
+		if ( isset( $_GET['ador_gateway_route'] ) && is_string( $_GET['ador_gateway_route'] ) ) {
 			$param = $this->normalize_gateway_route_slug( sanitize_text_field( wp_unslash( $_GET['ador_gateway_route'] ) ) );
 			if ( '' !== $param ) {
 				return $param;
@@ -407,17 +410,52 @@ class Ador_Tutorial_Portal_Plugin {
 	}
 
 	private function has_ador_deep_link_query_params() {
-		return '' !== $this->get_active_gateway_route_from_request() || isset( $_GET['section'] ) || isset( $_GET['service'] ) || isset( $_GET['job'] ) || isset( $_GET['dashboard'] ) || isset( $_GET['role'] ) || isset( $_GET['desk'] ) || isset( $_GET['ador_portal'] ) || isset( $_GET['ador_bundle_asset'] );
+		global $wp_query;
+		$deep_link_keys = array( 'section', 'service', 'job', 'dashboard', 'role', 'desk', 'ador_portal', 'ador_bundle_asset' );
+		foreach ( $deep_link_keys as $key ) {
+			if ( isset( $_GET[ $key ] ) ) {
+				if ( is_string( $_GET[ $key ] ) ) {
+					sanitize_text_field( wp_unslash( $_GET[ $key ] ) );
+				}
+				return true;
+			}
+		}
+		if ( ! ( $wp_query instanceof WP_Query ) ) {
+			if ( isset( $_GET['ador_gateway_route'] ) && is_string( $_GET['ador_gateway_route'] ) ) {
+				$param = $this->normalize_gateway_route_slug( sanitize_text_field( wp_unslash( $_GET['ador_gateway_route'] ) ) );
+				if ( '' !== $param ) {
+					return true;
+				}
+			}
+			$rel_path = strtolower( rtrim( $this->get_relative_request_path(), '/' ) );
+			return in_array( $rel_path, array( '/tutor-registration', '/parent-registration', '/tutor-portal', '/parent/portal', '/parent-portal' ), true );
+		}
+		return '' !== $this->get_active_gateway_route_from_request();
 	}
 
 	private function is_default_wp_archive_or_sample_post() {
-		if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+		global $wp_query;
+		if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) || ( function_exists( 'wp_is_json_request' ) && wp_is_json_request() ) ) {
 			return false;
 		}
 		if ( $this->has_ador_deep_link_query_params() ) {
 			return false;
 		}
 		$rel_route = $this->get_relative_request_path();
+		if ( ! ( $wp_query instanceof WP_Query ) ) {
+			foreach ( array( 'cat', 'tag', 'author', 's', 'm', 'attachment_id' ) as $archive_key ) {
+				if ( isset( $_GET[ $archive_key ] ) && is_string( $_GET[ $archive_key ] ) && '' !== trim( sanitize_text_field( wp_unslash( $_GET[ $archive_key ] ) ) ) ) {
+					return true;
+				}
+			}
+			if ( preg_match( '#^/(category|tag|author|hello-world)(/|$)#i', $rel_route ) ) {
+				return true;
+			}
+			if ( preg_match( '#^/\d{4}/\d{2}(/\d{2})?(/|$)#', $rel_route ) ) {
+				return true;
+			}
+			return false;
+		}
 		if ( is_category() || is_tag() || is_author() || is_date() || is_tax() || is_archive() || is_search() || is_attachment() ) {
 			return true;
 		}
@@ -551,6 +589,15 @@ class Ador_Tutorial_Portal_Plugin {
 	}
 
 	public function filter_wp_robots_directives( $robots ) {
+		global $wp_query;
+		if (
+			( function_exists( 'is_admin' ) && is_admin() ) ||
+			( function_exists( 'wp_doing_ajax' ) && wp_doing_ajax() ) ||
+			( function_exists( 'wp_is_json_request' ) && wp_is_json_request() ) ||
+			! ( $wp_query instanceof WP_Query )
+		) {
+			return $robots;
+		}
 		if ( $this->is_default_wp_archive_or_sample_post() ) {
 			if ( ! is_array( $robots ) ) {
 				$robots = array();
@@ -3077,7 +3124,12 @@ class Ador_Tutorial_Portal_Plugin {
 			return $posts;
 		};
 
-		// 1. Guest / Public Website Scope: return ONLY open/published/active jobs + published blog posts + tombstones (zero PII/admin dump)
+		$get_pricing_packages = function() use ( $filter_deleted ) {
+			$raw = get_option( 'ador_portal_pricing_packages', array() );
+			return is_array( $raw ) ? $filter_deleted( $raw ) : array();
+		};
+
+		// 1. Guest / Public Website Scope: return ONLY open/published/active jobs + published blog posts + pricing catalog + tombstones (zero PII/admin dump)
 		if ( 'guest' === $role ) {
 			$all_jobs = $this->load_persistent_monthly_collection( 'ador_portal_jobs', 'ador_jobs', $deleted_ids );
 			foreach ( $all_jobs as $j_idx => $j_row ) {
@@ -3103,6 +3155,7 @@ class Ador_Tutorial_Portal_Plugin {
 					'lastUpdated'          => $last_updated,
 					'jobs'                 => $open_jobs,
 					'educationalBlogPosts' => $get_educational_blog_posts( true ),
+					'pricingPackages'      => $get_pricing_packages(),
 					'deletedIds'           => $deleted_ids,
 				)
 			);
@@ -3194,6 +3247,7 @@ class Ador_Tutorial_Portal_Plugin {
 						'parentInbox'          => array(),
 						'parentInquiries'      => array(),
 						'educationalBlogPosts' => $get_educational_blog_posts( true ),
+						'pricingPackages'      => $get_pricing_packages(),
 						'deletedIds'           => $deleted_ids,
 					)
 				);
@@ -3582,6 +3636,7 @@ class Ador_Tutorial_Portal_Plugin {
 					'parentInbox'          => $my_inquiries,
 					'parentInquiries'      => $my_inquiries,
 					'educationalBlogPosts' => $get_educational_blog_posts( true ),
+					'pricingPackages'      => $get_pricing_packages(),
 					'deletedIds'           => $deleted_ids,
 				)
 			);
@@ -3646,6 +3701,7 @@ class Ador_Tutorial_Portal_Plugin {
 						'parentTutorRequests'       => array(),
 						'jobs'                      => $open_jobs,
 						'educationalBlogPosts'      => $get_educational_blog_posts( true ),
+						'pricingPackages'           => $get_pricing_packages(),
 						'deletedIds'                => $deleted_ids,
 					)
 				);
@@ -3818,6 +3874,7 @@ class Ador_Tutorial_Portal_Plugin {
 					'parentTutorRequests'       => $my_requests,
 					'jobs'                      => $open_jobs,
 					'educationalBlogPosts'      => $get_educational_blog_posts( true ),
+					'pricingPackages'           => $get_pricing_packages(),
 					'deletedIds'                => $deleted_ids,
 				)
 			);
@@ -3847,6 +3904,7 @@ class Ador_Tutorial_Portal_Plugin {
 			'academicQualificationDocs' => true,
 			'payouts'                   => true,
 			'educationalBlogPosts'      => true,
+			'pricingPackages'           => true,
 			'auditHistory'              => $include_all || in_array( 'audit', $include_tokens, true ) || 'audit' === $active_tab,
 			'trashVault'                => $include_all || in_array( 'trash', $include_tokens, true ) || 'trash' === $active_tab,
 			'credentials'               => $include_all || in_array( 'credentials', $include_tokens, true ),
@@ -3875,6 +3933,8 @@ class Ador_Tutorial_Portal_Plugin {
 				'jobs'                    => array( 'jobs', 'applications', 'signedContracts', 'tutors' ),
 				'blog'                    => array( 'educationalBlogPosts' ),
 				'educational-blog'        => array( 'educationalBlogPosts' ),
+				'pricing'                 => array( 'pricingPackages' ),
+				'pricing-packages'        => array( 'pricingPackages' ),
 				'roles'                   => array( 'subAdmins' ),
 				'payouts'                 => array( 'payouts', 'tutors', 'parentTutorRequests' ),
 			);
@@ -3903,7 +3963,7 @@ class Ador_Tutorial_Portal_Plugin {
 		};
 
 		$loaded_cols = array();
-		$load_col    = function( $col_key ) use ( &$loaded_cols, $filter_deleted, $get_daily_logs, $get_parent_inquiries, $get_educational_blog_posts ) {
+		$load_col    = function( $col_key ) use ( &$loaded_cols, $filter_deleted, $get_daily_logs, $get_parent_inquiries, $get_educational_blog_posts, $get_pricing_packages ) {
 			if ( array_key_exists( $col_key, $loaded_cols ) ) {
 				return $loaded_cols[ $col_key ];
 			}
@@ -3963,6 +4023,9 @@ class Ador_Tutorial_Portal_Plugin {
 					break;
 				case 'educationalBlogPosts':
 					$loaded_cols[ $col_key ] = $get_educational_blog_posts( false );
+					break;
+				case 'pricingPackages':
+					$loaded_cols[ $col_key ] = $get_pricing_packages();
 					break;
 				case 'subAdmins':
 					$loaded_cols[ $col_key ] = $filter_deleted( get_option( 'ador_portal_subadmins', array() ) );
@@ -4155,6 +4218,9 @@ class Ador_Tutorial_Portal_Plugin {
 		}
 		if ( ! empty( $wanted['educationalBlogPosts'] ) ) {
 			$response_payload['educationalBlogPosts'] = $slice_list( $load_col( 'educationalBlogPosts' ) );
+		}
+		if ( ! empty( $wanted['pricingPackages'] ) ) {
+			$response_payload['pricingPackages'] = $load_col( 'pricingPackages' );
 		}
 		if ( $wanted['auditHistory'] ) {
 			$response_payload['auditHistory'] = $slice_list( $filter_deleted( get_option( 'ador_revisions_audit_log', array() ) ) );
@@ -7628,14 +7694,14 @@ class Ador_Tutorial_Portal_Plugin {
 				);
 			};
 			if ( $is_tutor_actor ) {
-				unset( $params['parents'], $params['parentRegistrations'], $params['subAdmins'], $params['educationalBlogPosts'] );
+				unset( $params['parents'], $params['parentRegistrations'], $params['subAdmins'], $params['educationalBlogPosts'], $params['pricingPackages'] );
 				foreach ( array( 'tutors', 'tutorRegistrations' ) as $tk ) {
 					if ( isset( $params[ $tk ] ) && is_array( $params[ $tk ] ) ) {
 						$params[ $tk ] = $filter_owned( $params[ $tk ], array( 'id', 'tutorId' ), array( 'email', 'tutorEmail' ) );
 					}
 				}
 			} elseif ( $is_parent_actor ) {
-				unset( $params['tutors'], $params['tutorRegistrations'], $params['jobs'], $params['subAdmins'], $params['educationalBlogPosts'] );
+				unset( $params['tutors'], $params['tutorRegistrations'], $params['jobs'], $params['subAdmins'], $params['educationalBlogPosts'], $params['pricingPackages'] );
 				foreach ( array( 'parents', 'parentRegistrations' ) as $pk ) {
 					if ( isset( $params[ $pk ] ) && is_array( $params[ $pk ] ) ) {
 						$params[ $pk ] = $filter_owned( $params[ $pk ], array( 'id', 'parentId' ), array( 'email', 'parentEmail' ) );
@@ -7714,6 +7780,8 @@ class Ador_Tutorial_Portal_Plugin {
 				'educationalblogposts'      => 'educationalBlogPosts',
 				'blogposts'                 => 'educationalBlogPosts',
 				'blog'                      => 'educationalBlogPosts',
+				'pricingpackages'           => 'pricingPackages',
+				'pricing'                   => 'pricingPackages',
 				'academicqualificationdocs' => 'academicQualificationDocs',
 				'qualificationdocs'         => 'academicQualificationDocs',
 				'qualifications'            => 'academicQualificationDocs',
@@ -8002,6 +8070,7 @@ class Ador_Tutorial_Portal_Plugin {
 			'parents'                   => 'ador_portal_parents',
 			'tutorRegistrations'        => 'ador_portal_tutor_registrations',
 			'educationalBlogPosts'      => 'ador_portal_educational_blog_posts',
+			'pricingPackages'           => 'ador_portal_pricing_packages',
 			'subAdmins'                 => 'ador_portal_subadmins',
 			'auditHistory'              => 'ador_revisions_audit_log',
 			'trashVault'                => 'ador_portal_trash_vault',
@@ -8459,6 +8528,9 @@ class Ador_Tutorial_Portal_Plugin {
 			}
 			if ( isset( $mutated_keys['educationalBlogPosts'] ) ) {
 				$fast_payload['educationalBlogPosts'] = $filter_mutated( get_option( 'ador_portal_educational_blog_posts', array() ) );
+			}
+			if ( isset( $mutated_keys['pricingPackages'] ) ) {
+				$fast_payload['pricingPackages'] = $filter_mutated( get_option( 'ador_portal_pricing_packages', array() ) );
 			}
 			if ( isset( $mutated_keys['academicQualificationDocs'] ) ) {
 				$fast_payload['academicQualificationDocs'] = $filter_mutated( get_option( 'ador_portal_academic_qualification_docs', array() ) );

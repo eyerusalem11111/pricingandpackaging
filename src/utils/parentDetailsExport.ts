@@ -1,4 +1,7 @@
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import type { PricingCatalogConfig, SupportedLanguage } from '../types';
+import { getParentPdfAndSwitchTranslations } from '../data/parentPdfAndSwitchTranslations';
+import { resolveParentPackageSummary } from './parentPackageSummary';
 import {
   formatReadableTimestamp,
   normalizeParentExportRecord,
@@ -74,11 +77,13 @@ const rasterizeUnicodeLineToPng = async (
 
 export const downloadParentDetailsPdf = async (
   rawRecords: any | any[],
-  options?: { fileName?: string }
+  options?: { fileName?: string; language?: SupportedLanguage; pricingCatalog?: PricingCatalogConfig | null }
 ): Promise<boolean> => {
   const inputList = Array.isArray(rawRecords) ? rawRecords : [rawRecords];
   if (inputList.length === 0) return false;
 
+  const lang = options?.language || 'en';
+  const pdfTr = getParentPdfAndSwitchTranslations(lang);
   const records = inputList.map((item, idx) => normalizeParentExportRecord(item, idx));
 
   const ROYAL_BLUE = rgb(0 / 255, 74 / 255, 173 / 255); // #004AAD
@@ -402,9 +407,9 @@ export const downloadParentDetailsPdf = async (
     return bodyBottomY - 10;
   };
 
-  const renderSingleParentPages = async (rec: NormalizedParentExportRecord) => {
+  const renderSingleParentPages = async (rec: NormalizedParentExportRecord, rawSource: any) => {
     let page = pdfDoc.addPage([PAGE_W, PAGE_H]);
-    let cursorY = await drawBrandedHeader(page, `Parent Record: ${rec.parentFullName} (${rec.id})`);
+    let cursorY = await drawBrandedHeader(page, `${rec.parentFullName} (${rec.id})`);
 
     // Record Identity Strip
     const stripH = 44;
@@ -474,61 +479,75 @@ export const downloadParentDetailsPdf = async (
 
     cursorY -= stripH + 10;
 
+    const pkgSummary = resolveParentPackageSummary(rawSource || {}, lang, options?.pricingCatalog);
     const sections: Array<{ title: string; items: KeyValueItem[] }> = [
       {
-        title: '1. Parent & Contact Information',
+        title: pdfTr.pdfSection1Title,
         items: [
-          { label: 'Parent Full Name', value: rec.parentFullName },
-          { label: 'Registration ID', value: rec.id },
-          { label: 'Primary Phone Number', value: rec.phoneNumber1 },
-          { label: 'Secondary Phone Number', value: rec.phoneNumber2 },
-          { label: 'Email Address', value: rec.email },
-          { label: 'Telegram Username', value: rec.telegramUsername },
-          { label: 'City & Sub-City', value: rec.city !== NOT_SPECIFIED || rec.subcity !== NOT_SPECIFIED ? `${rec.city}, ${rec.subcity}` : NOT_SPECIFIED },
-          { label: 'Specific Area & Landmark', value: rec.specificArea !== NOT_SPECIFIED || rec.landmark !== NOT_SPECIFIED ? `${rec.specificArea}${rec.landmark !== NOT_SPECIFIED ? ` (Near ${rec.landmark})` : ''}` : NOT_SPECIFIED },
-          { label: 'Registration Date & Time', value: rec.registrationTimestamp },
-          { label: 'Current Status', value: rec.statusLabel },
+          { label: pdfTr.pdfParentFullNameLabel, value: rec.parentFullName },
+          { label: pdfTr.pdfParentIdLabel, value: rec.id },
+          { label: pdfTr.pdfPrimaryPhoneLabel, value: rec.phoneNumber1 },
+          { label: pdfTr.pdfSecondaryPhoneLabel, value: rec.phoneNumber2 },
+          { label: pdfTr.pdfEmailLabel, value: rec.email },
+          { label: pdfTr.pdfTelegramLabel, value: rec.telegramUsername },
+          { label: pdfTr.pdfAddressLabel, value: rec.city !== NOT_SPECIFIED || rec.subcity !== NOT_SPECIFIED ? `${rec.city}, ${rec.subcity}` : pdfTr.pdfNotSpecified },
+          { label: pdfTr.pdfDeliveryModeLabel, value: rec.deliveryMode },
+          { label: pdfTr.pdfRegDateLabel, value: rec.registrationTimestamp },
+          { label: pdfTr.pdfStatusLabel, value: rec.statusLabel },
         ],
       },
       {
-        title: '2. Student & Academic Requirements',
+        title: pdfTr.pdfSection2Title,
         items: [
-          { label: 'Student Full Name(s)', value: rec.studentFullName },
-          { label: 'Grade Level', value: rec.gradeLevel },
-          { label: 'Current School', value: rec.currentSchool },
-          { label: 'Tutoring Mode', value: rec.deliveryMode },
-          { label: 'Requested Subjects', value: rec.requestedSubjects, fullWidth: true },
-          { label: 'Curriculum & Track Specifications', value: rec.curriculumDetails, fullWidth: true },
-          { label: 'Subscribed Programs / Services', value: rec.programsSubscribed, fullWidth: true },
+          { label: pdfTr.pdfStudentNameLabel, value: rec.studentFullName },
+          { label: pdfTr.pdfGradeLevelsLabel, value: rec.gradeLevel },
+          { label: pdfTr.pdfCurrentSchoolLabel, value: rec.currentSchool },
+          { label: pdfTr.pdfDeliveryModeLabel, value: rec.deliveryMode },
+          { label: pdfTr.pdfRequestedSubjectsLabel, value: rec.requestedSubjects, fullWidth: true },
+          { label: pdfTr.pdfCurriculumTrackLabel, value: rec.curriculumDetails, fullWidth: true },
+          { label: pdfTr.pdfSelectedServicesLabel, value: rec.programsSubscribed, fullWidth: true },
           ...(rec.specialNeeds !== NOT_SPECIFIED
-            ? [{ label: 'Special Needs & Accessibility Support', value: rec.specialNeeds, fullWidth: true }]
+            ? [{ label: pdfTr.pdfSpecialNeedsLabel, value: rec.specialNeeds, fullWidth: true }]
             : []),
           ...(rec.customLanguageOrService !== NOT_SPECIFIED
-            ? [{ label: 'Custom Language / Unlisted Service Request', value: rec.customLanguageOrService, fullWidth: true }]
+            ? [{ label: pdfTr.pdfCustomLangLabel, value: rec.customLanguageOrService, fullWidth: true }]
             : []),
         ],
       },
       {
-        title: '3. Schedule Time & Preferred Contact Methods',
+        title: pdfTr.pdfSection3Title,
         items: [
           {
-            label: 'Preferred Contact Methods',
+            label: pdfTr.pdfPreferredContactMethodLabel,
             value: rec.preferredContactMethodsDisplay,
             badges: rec.preferredContactMethods.length > 0 ? rec.preferredContactMethods : undefined,
           },
-          { label: 'Available Communication Time', value: rec.availableCommunicationTime },
-          { label: 'Preferred Tutoring Days', value: rec.preferredDays },
-          { label: 'Preferred Time Slots', value: rec.preferredTimeSlots },
-          { label: 'Session Hours / Daily Duration', value: rec.sessionHours },
-          { label: 'Preferred Start Date & Commitment', value: rec.startDate !== NOT_SPECIFIED ? `${rec.startDate} (${rec.yearlyCommitment})` : rec.yearlyCommitment },
+          { label: pdfTr.pdfPreferredContactTimeLabel, value: rec.availableCommunicationTime },
+          { label: pdfTr.pdfTutoringDaysLabel, value: rec.preferredDays },
+          { label: pdfTr.pdfPreferredTimeBlockLabel, value: rec.preferredTimeSlots },
+          { label: pdfTr.pdfHoursPerDayLabel, value: rec.sessionHours },
+          { label: pdfTr.pdfPlanCommitmentLabel, value: rec.startDate !== NOT_SPECIFIED ? `${rec.startDate} (${rec.yearlyCommitment})` : rec.yearlyCommitment },
         ],
       },
       {
-        title: '4. Payment Verification & Additional Notes',
+        title: pdfTr.pdfSection4Title,
         items: [
-          { label: 'Payment Method', value: rec.paymentMethod },
-          { label: 'Transaction Reference', value: rec.transactionReference },
-          { label: 'Additional Notes', value: rec.additionalNotes, fullWidth: true },
+          { label: pdfTr.pdfPaymentMethodLabel, value: rec.paymentMethod },
+          { label: pdfTr.pdfTransactionRefLabel, value: rec.transactionReference },
+          { label: pdfTr.pdfNotesLabel, value: rec.additionalNotes, fullWidth: true },
+        ],
+      },
+      {
+        title: pdfTr.pdfSection5PackageTitle,
+        items: [
+          { label: pdfTr.pdfSelectedPackageLabel, value: pkgSummary.selectedPackageTitle },
+          { label: pdfTr.pdfServiceCategoryLabel, value: pkgSummary.serviceCategoryLabel },
+          { label: pdfTr.pdfCurriculumLevelLabel, value: pkgSummary.curriculumLevelCombined },
+          { label: pdfTr.pdfQuotedFeeLabel, value: pkgSummary.quotedFeeFormatted },
+          { label: pdfTr.pdfPaymentRoutingLabel, value: pkgSummary.paymentRouting },
+          { label: pdfTr.pdfReplacementPolicyLabel, value: pkgSummary.replacementPolicy },
+          { label: pdfTr.pdfBillingUnitNoteLabel, value: pkgSummary.billingUnitConfirmationNote, fullWidth: true },
+          { label: pdfTr.pdfSwitchRequestStatusLabel, value: pkgSummary.latestSwitchStatusLabel, fullWidth: true },
         ],
       },
     ];
@@ -537,7 +556,7 @@ export const downloadParentDetailsPdf = async (
       const neededH = 22 + measureKeyValueSectionHeight(sec.items) + 12;
       if (cursorY - neededH < FOOTER_Y + 18) {
         page = pdfDoc.addPage([PAGE_W, PAGE_H]);
-        cursorY = await drawBrandedHeader(page, `Parent Record (Cont.): ${rec.parentFullName} (${rec.id})`);
+        cursorY = await drawBrandedHeader(page, `${pdfTr.pdfContinuedLabel}: ${rec.parentFullName} (${rec.id})`);
       }
       cursorY = await drawKeyValueSection(page, cursorY, sec.title, sec.items);
     }
@@ -675,8 +694,8 @@ export const downloadParentDetailsPdf = async (
     }
   }
 
-  for (const rec of records) {
-    await renderSingleParentPages(rec);
+  for (let i = 0; i < records.length; i++) {
+    await renderSingleParentPages(records[i], inputList[i]);
   }
 
   // Stamp branded footer + Page X of Y on every page
@@ -729,19 +748,26 @@ export const downloadParentDetailsPdf = async (
   return true;
 };
 
-export const buildParentDetailsPrintableHtml = (rawRecords: any | any[]): string => {
+export const buildParentDetailsPrintableHtml = (
+  rawRecords: any | any[],
+  options?: { language?: SupportedLanguage; pricingCatalog?: PricingCatalogConfig | null }
+): string => {
+  const lang = options?.language || 'en';
+  const isRtl = lang === 'ar';
+  const pdfTr = getParentPdfAndSwitchTranslations(lang);
   const inputList = Array.isArray(rawRecords) ? rawRecords : [rawRecords];
   const records = inputList.map((item, idx) => normalizeParentExportRecord(item, idx));
   const exportNow = formatReadableTimestamp(Date.now());
 
   const cardsHtml = records
-    .map((rec) => {
+    .map((rec, idx) => {
+      const pkgSummary = resolveParentPackageSummary(inputList[idx] || {}, lang, options?.pricingCatalog);
       const contactBadgesHtml =
         rec.preferredContactMethods.length > 0
           ? rec.preferredContactMethods
               .map((m) => `<span class="badge badge-filled">${escapeHtml(m)}</span>`)
               .join(' ')
-          : `<span class="val-muted">${NOT_SPECIFIED}</span>`;
+          : `<span class="val-muted">${escapeHtml(pdfTr.pdfNotSpecified)}</span>`;
 
       const rowPair = (l1: string, v1: string, l2: string, v2: string) => `
         <div class="kv-grid">
@@ -813,21 +839,30 @@ export const buildParentDetailsPrintableHtml = (rawRecords: any | any[]): string
           ${rowPair('Session Hours / Daily Duration', rec.sessionHours, 'Preferred Start Date & Commitment', rec.startDate !== NOT_SPECIFIED ? `${rec.startDate} (${rec.yearlyCommitment})` : rec.yearlyCommitment)}
         </div>
 
-        <div class="sec-bar">4. Payment Verification &amp; Additional Notes</div>
+        <div class="sec-bar">${escapeHtml(pdfTr.pdfSection4Title)}</div>
         <div class="sec-box">
-          ${rowPair('Payment Method', rec.paymentMethod, 'Transaction Reference', rec.transactionReference)}
-          ${rowFull('Additional Notes', rec.additionalNotes)}
+          ${rowPair(pdfTr.pdfPaymentMethodLabel, rec.paymentMethod, pdfTr.pdfTransactionRefLabel, rec.transactionReference)}
+          ${rowFull(pdfTr.pdfNotesLabel, rec.additionalNotes)}
+        </div>
+
+        <div class="sec-bar">${escapeHtml(pdfTr.pdfSection5PackageTitle)}</div>
+        <div class="sec-box">
+          ${rowPair(pdfTr.pdfSelectedPackageLabel, pkgSummary.selectedPackageTitle, pdfTr.pdfServiceCategoryLabel, pkgSummary.serviceCategoryLabel)}
+          ${rowPair(pdfTr.pdfCurriculumLevelLabel, pkgSummary.curriculumLevelCombined, pdfTr.pdfQuotedFeeLabel, pkgSummary.quotedFeeFormatted)}
+          ${rowPair(pdfTr.pdfPaymentRoutingLabel, pkgSummary.paymentRouting, pdfTr.pdfReplacementPolicyLabel, pkgSummary.replacementPolicy)}
+          ${rowFull(pdfTr.pdfBillingUnitNoteLabel, pkgSummary.billingUnitConfirmationNote)}
+          ${rowFull(pdfTr.pdfSwitchRequestStatusLabel, pkgSummary.latestSwitchStatusLabel)}
         </div>
 
         <footer class="doc-footer">
-          Ador Tutorial &amp; Educational Support Portal &bull; Addis Ababa | Adama | Bishoftu | Hawassa | Bahir Dar | Gonder
+          ${escapeHtml(pdfTr.pdfFooterOrg)} &bull; Addis Ababa | Adama | Bishoftu | Hawassa | Bahir Dar | Gonder
         </footer>
       </section>`;
     })
     .join('');
 
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="${escapeHtml(lang)}" dir="${isRtl ? 'rtl' : 'ltr'}">
 <head>
 <meta charset="UTF-8" />
 <title>Ador Tutorial Center — Parent Registration &amp; Tutoring Request Summary</title>
@@ -924,11 +959,14 @@ export const buildParentDetailsPrintableHtml = (rawRecords: any | any[]): string
 </html>`;
 };
 
-export const printParentDetailsReport = (rawRecords: any | any[]): boolean => {
+export const printParentDetailsReport = (
+  rawRecords: any | any[],
+  options?: { language?: SupportedLanguage; pricingCatalog?: PricingCatalogConfig | null }
+): boolean => {
   if (typeof document === 'undefined') return false;
   const list = Array.isArray(rawRecords) ? rawRecords : [rawRecords];
   if (list.length === 0) return false;
-  const html = buildParentDetailsPrintableHtml(list);
+  const html = buildParentDetailsPrintableHtml(list, options);
   const iframe = document.createElement('iframe');
   iframe.style.position = 'fixed';
   iframe.style.right = '0';

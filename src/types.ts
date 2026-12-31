@@ -67,6 +67,7 @@ export type TutorInterviewStatus =
 
 export interface CurrentUser {
   id: string;
+  firebaseUid?: string;
   role: UserRole;
   name: string;
   email: string;
@@ -145,6 +146,18 @@ export interface ParentRegistration19 {
   hourlySubscriptionTier: string;
   // Step 4: Plan, Verification & Notes (19)
   yearlyPlanCommitment: string;
+  selectedPackageTier?: PricingPackageTierId;
+  selectedServiceCategory?: PricingServiceCategoryId;
+  selectedCurriculumTrack?: PricingCurriculumTrackId;
+  selectedPricingLevelId?: string;
+  selectedPricingLevelLabel?: string;
+  quotedRateEtb?: number;
+  pricingBillingUnit?: string;
+  packageBillingUnitConfirmed?: boolean;
+  packagePaymentRouting?: string;
+  packageReplacementGuarantee?: string;
+  packageSnapshotVersion?: number;
+  packageSwitchRequest?: ParentPackageSwitchRequest;
   additionalNotes?: string;
   transactionReference?: string;
   receiptScreenshotUrl?: string;
@@ -164,11 +177,16 @@ export interface ParentRegistration19 {
 export interface TutorRegistration21 {
   id: string;
   uid?: string;
+  firebaseUid?: string;
   authUid?: string;
   ownerUid?: string;
   displayId?: string;
   code?: string;
   previousDisplayIds?: string[];
+  deletedAt?: number | string | null;
+  isDeleted?: boolean;
+  deleted?: boolean;
+  archived?: boolean;
   submittedAt: string;
   // Step 1: Personal & Contact (1-8)
   profilePictureUrl: string;
@@ -337,11 +355,16 @@ export interface PaymentNotificationRecord {
 export interface TutorProfile {
   id: string;
   uid?: string;
+  firebaseUid?: string;
   authUid?: string;
   ownerUid?: string;
   displayId?: string;
   code?: string;
   previousDisplayIds?: string[];
+  deletedAt?: number | string | null;
+  isDeleted?: boolean;
+  deleted?: boolean;
+  archived?: boolean;
   name: string;
   email: string;
   phone: string;
@@ -727,6 +750,120 @@ export interface EducationalBlogPost {
   createdAt: number;
   updatedAt: number;
 }
+
+export type PricingPackageTierId = 'basic' | 'standard' | 'premium';
+export type PricingServiceCategoryId =
+  | 'educational_tutoring'
+  | 'language_digital_art_spiritual'
+  | 'psychological_support';
+export type PricingCurriculumTrackId = 'ethiopian_national' | 'international' | 'skill_level';
+
+export interface PricingTierLocaleOverride {
+  title?: string;
+  designedFor?: string;
+  serviceApproach?: string;
+  taglineEducational?: string;
+  taglineSkills?: string;
+  taglinePsychological?: string;
+  paymentRoutingLabel?: string;
+  replacementGuaranteeNote?: string;
+  includedFeatures?: string[];
+  excludedFeatures?: string[];
+}
+
+export interface PricingCatalogLocaleOverride {
+  educationalBillingUnitLabel?: string;
+  educationalBillingPendingBadge?: string;
+  educationalDisclaimerNote?: string;
+  hourlyDisclaimerNote?: string;
+  paymentRoutingBasicNote?: string;
+  paymentRoutingStandardPremiumNote?: string;
+  replacementGuaranteeSummary?: string;
+  serviceTerms?: string[];
+}
+
+export interface PricingTierConfig {
+  id: PricingPackageTierId;
+  title: string;
+  active: boolean;
+  featured: boolean;
+  designedFor: string;
+  serviceApproach: string;
+  taglineEducational: string;
+  taglineSkills: string;
+  taglinePsychological: string;
+  paymentRoutingLabel: string;
+  replacementGuaranteeNote: string;
+  includedFeatures: string[];
+  excludedFeatures: string[];
+  localeOverrides?: Partial<Record<SupportedLanguage, PricingTierLocaleOverride>>;
+  updatedAt?: number;
+}
+
+export interface PricingRateRow {
+  id: string;
+  category: PricingServiceCategoryId;
+  curriculumTrack: PricingCurriculumTrackId;
+  levelLabel: string;
+  unitLabel: string;
+  basicRateEtb: number;
+  standardRateEtb: number;
+  premiumRateEtb: number;
+  active: boolean;
+  localeLevelLabels?: Partial<Record<SupportedLanguage, string>>;
+  localeUnitLabels?: Partial<Record<SupportedLanguage, string>>;
+}
+
+export interface PricingCatalogConfig {
+  id: string;
+  version: number;
+  updatedAt: number;
+  updatedBy?: string;
+  educationalBillingUnitConfirmed: boolean;
+  educationalBillingUnitLabel: string;
+  educationalBillingPendingBadge: string;
+  educationalDisclaimerNote: string;
+  hourlyDisclaimerNote: string;
+  paymentRoutingBasicNote: string;
+  paymentRoutingStandardPremiumNote: string;
+  replacementGuaranteeSummary: string;
+  tiers: PricingTierConfig[];
+  rateRows: PricingRateRow[];
+  serviceTerms: string[];
+  localeOverrides?: Partial<Record<SupportedLanguage, PricingCatalogLocaleOverride>>;
+  contactWebsite: string;
+  contactEmail: string;
+  contactTelegram: string;
+  contactPhones: string[];
+}
+
+export interface ParentPackageSwitchRequest {
+  id: string;
+  requestedTier: PricingPackageTierId;
+  requestedCategory: PricingServiceCategoryId;
+  requestedCurriculumTrack?: PricingCurriculumTrackId;
+  requestedLevelId: string;
+  requestedLevelLabel: string;
+  quotedRateEtb: number;
+  billingUnit: string;
+  paymentRouting?: string;
+  replacementGuarantee?: string;
+  snapshotVersion?: number;
+  previousTier?: PricingPackageTierId;
+  previousCategory?: PricingServiceCategoryId;
+  previousCurriculumTrack?: PricingCurriculumTrackId;
+  previousLevelId?: string;
+  previousLevelLabel?: string;
+  previousRateEtb?: number;
+  previousBillingUnit?: string;
+  reason?: string;
+  requestedAt: number;
+  status: 'pending' | 'approved' | 'declined' | 'applied' | 'reviewed';
+  adminNote?: string;
+  reviewedAt?: number;
+  reviewedBy?: string;
+}
+
 
 
 

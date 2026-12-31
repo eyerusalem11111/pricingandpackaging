@@ -1,6 +1,14 @@
-import type { ParentRegistration19, SupportedLanguage } from '../types';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import type {
+  ParentRegistration19,
+  PricingCatalogConfig,
+  SupportedLanguage,
+} from '../types';
 import { MULTILINGUAL_SERVICES } from '../data/multilingualServices';
+import { getParentStep3Translations } from '../data/parentStep3Translations';
+import { getParentPdfAndSwitchTranslations } from '../data/parentPdfAndSwitchTranslations';
 import { normalizeParentExportRecord } from './parentExportNormalizer';
+import { resolveParentPackageSummary } from './parentPackageSummary';
 import { triggerSafeBlobDownload } from './tutorCvAndFiles';
 
 export const PREFERRED_CONTACT_TIME_PRESETS: readonly string[] = [
@@ -12,40 +20,78 @@ export const PREFERRED_CONTACT_TIME_PRESETS: readonly string[] = [
   'Only Working hours',
 ];
 
-const pdfSafe = (input: unknown): string =>
+export interface ParentPdfRenderOptions {
+  index?: number;
+  language?: SupportedLanguage;
+  pricingCatalog?: PricingCatalogConfig | null;
+}
+
+const hasNonWinAnsi = (text: string): boolean => /[^\x00-\xFF]/.test(text);
+
+const sanitizeAsciiFallback = (input: unknown): string =>
   String(input ?? '')
     .replace(/[\u2013\u2014]/g, '-')
     .replace(/\u2022/g, '|')
-    .replace(/[^\x20-\x7E]/g, ' ')
-    .replace(/\\/g, '\\\\')
-    .replace(/\(/g, '\\(')
-    .replace(/\)/g, '\\)')
+    .replace(/[^\x20-\xFF]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
-const wrapLines = (text: string, maxChars = 76): string[] => {
-  const out: string[] = [];
-  const clean = pdfSafe(text);
-  if (!clean) return [''];
-  const words = clean.split(/\s+/);
-  let cur = '';
-  for (const w of words) {
-    if (!cur) cur = w;
-    else if ((cur + ' ' + w).length <= maxChars) cur += ' ' + w;
-    else {
-      out.push(cur);
-      cur = w;
+async function rasterizeUnicodeTextToPng(
+  text: string,
+  fontSizePt: number,
+  bold: boolean,
+  invertedWhite: boolean,
+  rtl: boolean
+): Promise<{ bytes: Uint8Array; widthPt: number; heightPt: number } | null> {
+  if (typeof document === 'undefined') return null;
+  try {
+    const scale = 2.5;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const fontFamily =
+      '"Noto Sans Ethiopic", "Noto Sans Arabic", "Noto Sans SC", "Segoe UI", Arial, sans-serif';
+    ctx.font = `${bold ? '700' : '500'} ${fontSizePt * scale}px ${fontFamily}`;
+    const measured = Math.ceil(ctx.measureText(text).width) + 12;
+    const heightPx = Math.ceil(fontSizePt * scale * 1.48);
+    canvas.width = Math.max(24, measured);
+    canvas.height = Math.max(20, heightPx);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if ('direction' in ctx) {
+      (ctx as any).direction = rtl ? 'rtl' : 'ltr';
     }
+    ctx.font = `${bold ? '700' : '500'} ${fontSizePt * scale}px ${fontFamily}`;
+    ctx.fillStyle = invertedWhite ? '#FFFFFF' : '#004AAD';
+    ctx.textBaseline = 'middle';
+    if (rtl) {
+      ctx.textAlign = 'right';
+      ctx.fillText(text, canvas.width - 4, canvas.height / 2);
+    } else {
+      ctx.textAlign = 'left';
+      ctx.fillText(text, 4, canvas.height / 2);
+    }
+    const dataUrl = canvas.toDataURL('image/png');
+    const b64 = dataUrl.split(',')[1];
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return {
+      bytes,
+      widthPt: canvas.width / scale,
+      heightPt: canvas.height / scale,
+    };
+  } catch {
+    return null;
   }
-  if (cur) out.push(cur);
-  return out;
-};
+}
 
 /**
  * Resolves the parent's preferred contact / communication time across all known
  * registration aliases without empty-array short-circuiting.
  */
-export function resolvePreferredContactTime(raw: Partial<ParentRegistration19> & Record<string, any>): string {
+export function resolvePreferredContactTime(
+  raw: Partial<ParentRegistration19> & Record<string, any>
+): string {
   const candidates = [
     raw?.availableCommunicationTime,
     (raw as any)?.preferredContactTime,
@@ -133,6 +179,8 @@ export function resolveParentCurriculumSummary(
   intlCurriculumName: string;
   unlistedService: string;
 } {
+  const pdfTr = getParentPdfAndSwitchTranslations(lang);
+  const step3Tr = getParentStep3Translations(lang);
   const intlName = String(
     raw?.intlCurriculumName ||
       raw?.internationalCurriculum ||
@@ -147,18 +195,22 @@ export function resolveParentCurriculumSummary(
       Array.isArray(raw?.studentGradeLevel) ? raw.studentGradeLevel.join(' ') : String(raw?.studentGradeLevel || '')
     );
   const curriculumTrack = explicitTrack
-    ? explicitTrack
+    ? /international|check-?point|cambridge|british|ib|american/i.test(explicitTrack)
+      ? step3Tr.intlTrackName
+      : /national/i.test(explicitTrack)
+      ? step3Tr.nationalTrackName
+      : explicitTrack
     : hasIntlSignal
-    ? 'International Curriculum / Check-point'
-    : 'National Curriculum';
+    ? step3Tr.intlTrackName
+    : step3Tr.nationalTrackName;
 
   const services = resolveLocalizedServiceList(raw, lang);
-  const selectedServicesText = services.length > 0 ? services.join(', ') : 'Not specified';
-  const unlistedService = String(raw?.customUnlistedServiceText || '').trim() || 'Not specified';
+  const selectedServicesText = services.length > 0 ? services.join(', ') : pdfTr.pdfNotSpecified;
+  const unlistedService = String(raw?.customUnlistedServiceText || '').trim() || pdfTr.pdfNotSpecified;
   return {
     curriculumTrack,
     selectedServicesText,
-    intlCurriculumName: intlName || 'Not specified',
+    intlCurriculumName: intlName || pdfTr.pdfNotSpecified,
     unlistedService,
   };
 }
@@ -176,198 +228,444 @@ export function buildParentPdfFileName(record: Partial<ParentRegistration19>, in
 type PdfRow = { label: string; value: string; highlight?: boolean };
 type PdfSection = { title: string; rows: PdfRow[] };
 
+function resolveLocalizedStatusForPdf(statusRaw: string, lang: SupportedLanguage): string {
+  const pdfTr = getParentPdfAndSwitchTranslations(lang);
+  const low = String(statusRaw || 'pending').trim().toLowerCase();
+  if (low === 'verified' || low === 'approved' || low === 'active') return pdfTr.pdfStatusApproved;
+  if (low === 'declined' || low === 'rejected') return pdfTr.pdfStatusDeclined;
+  if (low === 'contacted') return pdfTr.pdfStatusContacted;
+  if (low === 'locked') return pdfTr.pdfStatusLocked;
+  return pdfTr.pdfStatusPending;
+}
+
+function resolveArgs(
+  indexOrOpts?: number | ParentPdfRenderOptions,
+  maybeOpts?: ParentPdfRenderOptions
+): { index?: number; language: SupportedLanguage; pricingCatalog?: PricingCatalogConfig | null } {
+  if (typeof indexOrOpts === 'object' && indexOrOpts !== null) {
+    return {
+      index: indexOrOpts.index,
+      language: indexOrOpts.language || 'en',
+      pricingCatalog: indexOrOpts.pricingCatalog,
+    };
+  }
+  return {
+    index: typeof indexOrOpts === 'number' ? indexOrOpts : undefined,
+    language: maybeOpts?.language || 'en',
+    pricingCatalog: maybeOpts?.pricingCatalog,
+  };
+}
+
 /**
- * Pure-JS, zero-dependency, synchronous valid %PDF-1.4 builder for Parent Registration Details.
- * Branded strictly in Royal Blue (#004AAD) and crisp White (#FFFFFF).
- * Always returns non-empty Uint8Array starting with %PDF-1.4.
+ * Generates a valid %PDF-1.4 document with full 11-locale Unicode & Arabic RTL support
+ * strictly branded in Royal Blue (#004AAD) and White (#FFFFFF).
  */
-export function buildParentRegistrationPdfBytes(
+export async function buildParentRegistrationPdfBytes(
   record: Partial<ParentRegistration19> & Record<string, any>,
-  index?: number
-): Uint8Array {
+  indexOrOpts?: number | ParentPdfRenderOptions,
+  maybeOpts?: ParentPdfRenderOptions
+): Promise<Uint8Array> {
+  const { index, language, pricingCatalog } = resolveArgs(indexOrOpts, maybeOpts);
+  const pdfTr = getParentPdfAndSwitchTranslations(language);
+  const isRtl = language === 'ar';
+
   const norm = normalizeParentExportRecord(record, index);
-  const preferredContactTime = resolvePreferredContactTime(record);
+  const localizeVal = (val: string) =>
+    !val || val === 'Not specified' ? pdfTr.pdfNotSpecified : val;
+
+  const preferredContactTimeRaw = resolvePreferredContactTime(record);
+  const preferredContactTime = localizeVal(preferredContactTimeRaw);
+  const localizedStatus = resolveLocalizedStatusForPdf(norm.statusRaw, language);
+
   const monthlyFee =
     record?.monthlyFee !== undefined && record?.monthlyFee !== null && String(record.monthlyFee).trim() !== ''
       ? `${record.monthlyFee} ETB`
       : record?.amountDue !== undefined && record?.amountDue !== null && String(record.amountDue).trim() !== ''
       ? `${record.amountDue} ETB`
-      : 'Not specified';
-  const nextDueDate = record?.nextDueDate ? String(record.nextDueDate).trim() : 'Not specified';
+      : pdfTr.pdfNotSpecified;
+  const nextDueDate = record?.nextDueDate ? String(record.nextDueDate).trim() : pdfTr.pdfNotSpecified;
 
-  const currSummary = resolveParentCurriculumSummary(record, 'en');
-  const gradesSummary = [
-    norm.gradeLevel !== 'Not specified' ? norm.gradeLevel : '',
-    record?.nationalCurriculumGrade ? `National: ${record.nationalCurriculumGrade}` : '',
-    record?.intlCurriculumGradeText || record?.internationalGrades
-      ? `Intl Grade: ${record.intlCurriculumGradeText || record.internationalGrades}`
-      : '',
-    record?.nationalExamGrade ? `National Exam: ${record.nationalExamGrade}` : '',
-    record?.checkpointGradeText || record?.internationalExamGrade
-      ? `Checkpoint: ${record.checkpointGradeText || record.internationalExamGrade}`
-      : '',
-  ]
-    .filter(Boolean)
-    .join(' | ') || 'Not specified';
+  const currSummary = resolveParentCurriculumSummary(record, language);
+  const gradesSummary =
+    [
+      norm.gradeLevel !== 'Not specified' ? norm.gradeLevel : '',
+      record?.nationalCurriculumGrade ? `National: ${record.nationalCurriculumGrade}` : '',
+      record?.intlCurriculumGradeText || record?.internationalGrades
+        ? `Intl: ${record.intlCurriculumGradeText || record.internationalGrades}`
+        : '',
+      record?.nationalExamGrade ? `National Exam: ${record.nationalExamGrade}` : '',
+      record?.checkpointGradeText || record?.internationalExamGrade
+        ? `Checkpoint: ${record.checkpointGradeText || record.internationalExamGrade}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' | ') || pdfTr.pdfNotSpecified;
+
+  const pkgSummary = resolveParentPackageSummary(record, language, pricingCatalog);
 
   const sections: PdfSection[] = [
     {
-      title: '1. PARENT & CONTACT INFORMATION',
+      title: pdfTr.pdfSection1Title,
       rows: [
-        { label: 'Parent ID', value: norm.id },
+        { label: pdfTr.pdfParentIdLabel, value: norm.id },
         ...(Array.isArray(record?.previousDisplayIds) && record.previousDisplayIds.length > 0
-          ? [{ label: 'Previous ID(s)', value: record.previousDisplayIds.join(', ') }]
+          ? [{ label: pdfTr.pdfPreviousIdsLabel, value: record.previousDisplayIds.join(', ') }]
           : []),
-        { label: 'Parent Full Name', value: norm.parentFullName },
-        { label: 'Primary Phone', value: norm.phoneNumber1 },
-        { label: 'Secondary Phone', value: norm.phoneNumber2 },
-        { label: 'Email Address', value: norm.email },
-        { label: 'Telegram Handle', value: norm.telegramUsername },
-        { label: 'Address / Region', value: norm.fullLocation },
-        { label: 'Delivery Mode', value: norm.deliveryMode },
+        { label: pdfTr.pdfParentFullNameLabel, value: localizeVal(norm.parentFullName) },
+        { label: pdfTr.pdfPrimaryPhoneLabel, value: localizeVal(norm.phoneNumber1) },
+        { label: pdfTr.pdfSecondaryPhoneLabel, value: localizeVal(norm.phoneNumber2) },
+        { label: pdfTr.pdfEmailLabel, value: localizeVal(norm.email) },
+        { label: pdfTr.pdfTelegramLabel, value: localizeVal(norm.telegramUsername) },
+        { label: pdfTr.pdfAddressLabel, value: localizeVal(norm.fullLocation) },
+        { label: pdfTr.pdfDeliveryModeLabel, value: localizeVal(norm.deliveryMode) },
       ],
     },
     {
-      title: '2. STUDENT, SERVICES & CURRICULUM CHOICES',
+      title: pdfTr.pdfSection2Title,
       rows: [
-        { label: 'Student Full Name', value: norm.studentFullName },
-        { label: 'Curriculum Track', value: currSummary.curriculumTrack, highlight: true },
-        { label: 'International Curriculum', value: currSummary.intlCurriculumName },
-        { label: 'Selected Services', value: currSummary.selectedServicesText, highlight: true },
-        { label: 'Other Unlisted Service', value: currSummary.unlistedService },
-        { label: 'Grade / Year Levels', value: gradesSummary },
-        { label: 'Current School', value: norm.currentSchool },
-        { label: 'Requested Subjects', value: norm.requestedSubjects },
-        { label: 'Special Needs Support', value: norm.specialNeeds },
-        { label: 'Custom Language / Note', value: norm.customLanguageOrService },
+        { label: pdfTr.pdfStudentNameLabel, value: localizeVal(norm.studentFullName) },
+        { label: pdfTr.pdfCurriculumTrackLabel, value: currSummary.curriculumTrack, highlight: true },
+        { label: pdfTr.pdfIntlCurriculumLabel, value: currSummary.intlCurriculumName },
+        { label: pdfTr.pdfSelectedServicesLabel, value: currSummary.selectedServicesText, highlight: true },
+        { label: pdfTr.pdfUnlistedServiceLabel, value: currSummary.unlistedService },
+        { label: pdfTr.pdfGradeLevelsLabel, value: gradesSummary },
+        { label: pdfTr.pdfCurrentSchoolLabel, value: localizeVal(norm.currentSchool) },
+        { label: pdfTr.pdfRequestedSubjectsLabel, value: localizeVal(norm.requestedSubjects) },
+        { label: pdfTr.pdfSpecialNeedsLabel, value: localizeVal(norm.specialNeeds) },
+        { label: pdfTr.pdfCustomLangLabel, value: localizeVal(norm.customLanguageOrService) },
       ],
     },
     {
-      title: '3. SCHEDULE & PREFERRED CONTACT TIME',
+      title: pdfTr.pdfSection3Title,
       rows: [
-        { label: 'Preferred Contact Time', value: preferredContactTime, highlight: true },
-        { label: 'Preferred Contact Method', value: norm.preferredContactMethodsDisplay },
-        { label: 'Tutoring Days / Week', value: norm.preferredDays },
-        { label: 'Preferred Daily Time Block', value: norm.preferredTimeSlots },
-        { label: 'Hours per Day / Tier', value: norm.sessionHours },
-        { label: 'Plan Commitment', value: norm.yearlyCommitment },
-        { label: 'Preferred Start Date', value: norm.startDate },
+        { label: pdfTr.pdfPreferredContactTimeLabel, value: preferredContactTime, highlight: true },
+        { label: pdfTr.pdfPreferredContactMethodLabel, value: localizeVal(norm.preferredContactMethodsDisplay) },
+        { label: pdfTr.pdfTutoringDaysLabel, value: localizeVal(norm.preferredDays) },
+        { label: pdfTr.pdfPreferredTimeBlockLabel, value: localizeVal(norm.preferredTimeSlots) },
+        { label: pdfTr.pdfHoursPerDayLabel, value: localizeVal(norm.sessionHours) },
+        { label: pdfTr.pdfPlanCommitmentLabel, value: localizeVal(norm.yearlyCommitment) },
+        { label: pdfTr.pdfStartDateLabel, value: localizeVal(norm.startDate) },
       ],
     },
     {
-      title: '4. PAYMENT, STATUS & ADDITIONAL NOTES',
+      title: pdfTr.pdfSection4Title,
       rows: [
-        { label: 'Verification Status', value: norm.statusLabel },
-        { label: 'Registration Date', value: norm.registrationTimestamp },
-        { label: 'Payment Method', value: norm.paymentMethod },
-        { label: 'Transaction Reference', value: norm.transactionReference },
-        { label: 'Monthly Fee / Amount Due', value: monthlyFee },
-        { label: 'Next Due Date', value: nextDueDate },
-        { label: 'Additional Notes', value: norm.additionalNotes },
+        { label: pdfTr.pdfStatusLabel, value: localizedStatus },
+        { label: pdfTr.pdfRegDateLabel, value: localizeVal(norm.registrationTimestamp) },
+        { label: pdfTr.pdfPaymentMethodLabel, value: localizeVal(norm.paymentMethod) },
+        { label: pdfTr.pdfTransactionRefLabel, value: localizeVal(norm.transactionReference) },
+        { label: pdfTr.pdfMonthlyFeeLabel, value: monthlyFee },
+        { label: pdfTr.pdfNextDueDateLabel, value: nextDueDate },
+        { label: pdfTr.pdfNotesLabel, value: localizeVal(norm.additionalNotes) },
+      ],
+    },
+    {
+      title: pdfTr.pdfSection5PackageTitle,
+      rows: [
+        { label: pdfTr.pdfSelectedPackageLabel, value: pkgSummary.selectedPackageTitle, highlight: true },
+        { label: pdfTr.pdfServiceCategoryLabel, value: pkgSummary.serviceCategoryLabel },
+        { label: pdfTr.pdfCurriculumLevelLabel, value: pkgSummary.curriculumLevelCombined },
+        { label: pdfTr.pdfQuotedFeeLabel, value: pkgSummary.quotedFeeFormatted, highlight: true },
+        { label: pdfTr.pdfBillingUnitNoteLabel, value: pkgSummary.billingUnitConfirmationNote },
+        { label: pdfTr.pdfPaymentRoutingLabel, value: pkgSummary.paymentRouting },
+        { label: pdfTr.pdfReplacementPolicyLabel, value: pkgSummary.replacementPolicy },
+        {
+          label: pdfTr.pdfSwitchRequestStatusLabel,
+          value: pkgSummary.latestSwitchStatusLabel,
+          highlight: Boolean(pkgSummary.latestSwitchStatusRaw),
+        },
       ],
     },
   ];
 
-  // Layout constants (A4: 595 x 842 pt)
-  const pageW = 595;
-  const pageH = 842;
+  const ROYAL_BLUE = rgb(0 / 255, 74 / 255, 173 / 255); // #004AAD
+  const WHITE = rgb(1, 1, 1);
+
+  const pageW = 595.28; // A4
+  const pageH = 841.89;
   const marginX = 34;
   const contentW = pageW - marginX * 2;
-  const labelW = 165;
-  const valueMaxChars = 58;
+  const labelW = 175;
+  const valueW = contentW - labelW - 14;
 
-  const pages: string[][] = [];
-  let currentOps: string[] = [];
-  let y = pageH;
+  const pdfDoc = await PDFDocument.create();
+  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
-  const pushHeader = (isContinuation: boolean) => {
-    // Solid Royal Blue header banner (#004AAD = 0 0.29 0.678)
-    currentOps.push('0 0.29 0.678 rg');
-    currentOps.push(`${marginX} ${pageH - 82} ${contentW} 56 re f`);
-    currentOps.push('1 1 1 rg');
-    currentOps.push(
-      `BT /F2 13 Tf ${marginX + 16} ${pageH - 49} Td (ADOR TUTORIAL CENTER | PARENT REGISTRATION RECORD) Tj ET`
-    );
-    const sub = isContinuation
-      ? `Continued | Parent ID: ${pdfSafe(norm.id)} | ${pdfSafe(norm.parentFullName)}`
-      : `Parent ID: ${pdfSafe(norm.id)} | Status: ${pdfSafe(norm.statusLabel)} | Preferred Contact Time: ${pdfSafe(preferredContactTime)}`;
-    currentOps.push(
-      `BT /F1 8.5 Tf ${marginX + 16} ${pageH - 68} Td (${pdfSafe(sub).slice(0, 96)}) Tj ET`
-    );
-    y = pageH - 98;
+  const estimateWidth = (txt: string, font: any, size: number): number => {
+    if (!hasNonWinAnsi(txt)) {
+      try {
+        return font.widthOfTextAtSize(txt, size);
+      } catch {
+        return txt.length * size * 0.54;
+      }
+    }
+    return txt.length * size * 0.62;
   };
 
-  const finalizePage = () => {
-    currentOps.push('0 0.29 0.678 rg');
-    currentOps.push(`${marginX} 34 ${contentW} 1.2 re f`);
-    currentOps.push(
-      `BT /F1 7.5 Tf ${marginX} 22 Td (Official Ador Tutorial Center Record | Generated: ${pdfSafe(
-        new Date().toISOString().replace('T', ' ').slice(0, 16)
-      )} | Page ${pages.length + 1}) Tj ET`
-    );
-    pages.push(currentOps);
-    currentOps = [];
+  const wrapLines = (text: string, size: number, bold: boolean, maxWidth: number): string[] => {
+    const clean = String(text ?? pdfTr.pdfNotSpecified).replace(/\s+/g, ' ').trim() || pdfTr.pdfNotSpecified;
+    const font = bold ? fontBold : fontRegular;
+    const words = clean.split(/\s+/);
+    const out: string[] = [];
+    let cur = '';
+
+    for (const w of words) {
+      const cand = cur ? `${cur} ${w}` : w;
+      if (estimateWidth(cand, font, size) <= maxWidth) {
+        cur = cand;
+      } else {
+        if (cur) out.push(cur);
+        if (estimateWidth(w, font, size) > maxWidth) {
+          // Break very long words/URLs/strings (including CJK without spaces)
+          let chunk = '';
+          for (const ch of Array.from(w)) {
+            if (estimateWidth(chunk + ch, font, size) <= maxWidth) {
+              chunk += ch;
+            } else {
+              if (chunk) out.push(chunk);
+              chunk = ch;
+            }
+          }
+          cur = chunk;
+        } else {
+          cur = w;
+        }
+      }
+    }
+    if (cur) out.push(cur);
+    return out.length > 0 ? out : [pdfTr.pdfNotSpecified];
   };
 
-  const ensureSpace = (needed: number) => {
-    if (y - needed < 48) {
-      finalizePage();
-      pushHeader(true);
+  const drawText = async (
+    page: any,
+    text: string,
+    x: number,
+    y: number,
+    size: number,
+    bold: boolean,
+    invertedWhite = false,
+    maxWidth?: number,
+    alignRight = false
+  ) => {
+    const safeStr = String(text ?? pdfTr.pdfNotSpecified);
+    const useRtl = isRtl || alignRight;
+    if (!hasNonWinAnsi(safeStr)) {
+      const font = bold ? fontBold : fontRegular;
+      let drawX = x;
+      if (alignRight && maxWidth) {
+        const w = Math.min(maxWidth, estimateWidth(safeStr, font, size));
+        drawX = x + maxWidth - w;
+      }
+      try {
+        page.drawText(safeStr, {
+          x: drawX,
+          y,
+          size,
+          font,
+          color: invertedWhite ? WHITE : ROYAL_BLUE,
+          maxWidth,
+        });
+        return;
+      } catch {
+        // Fallback to rasterizer below
+      }
+    }
+
+    const raster = await rasterizeUnicodeTextToPng(safeStr, size, bold, invertedWhite, isRtl);
+    if (raster) {
+      const img = await pdfDoc.embedPng(raster.bytes);
+      const scaleFactor = maxWidth && raster.widthPt > maxWidth ? maxWidth / raster.widthPt : 1;
+      const drawW = raster.widthPt * scaleFactor;
+      const drawH = raster.heightPt * scaleFactor;
+      const drawX = useRtl && maxWidth ? x + maxWidth - drawW : x;
+      page.drawImage(img, {
+        x: drawX,
+        y: y - 2.5,
+        width: drawW,
+        height: drawH,
+      });
+    } else {
+      const asciiFallback = sanitizeAsciiFallback(safeStr) || pdfTr.pdfNotSpecified;
+      page.drawText(asciiFallback, {
+        x,
+        y,
+        size,
+        font: bold ? fontBold : fontRegular,
+        color: invertedWhite ? WHITE : ROYAL_BLUE,
+      });
     }
   };
 
-  pushHeader(false);
+  let page = pdfDoc.addPage([pageW, pageH]);
+  let y = pageH;
 
-  // Highlighted Preferred Contact Time summary strip on page 1
-  currentOps.push('0 0.29 0.678 RG');
-  currentOps.push('1.5 w');
-  currentOps.push(`${marginX} ${y - 32} ${contentW} 32 re S`);
-  currentOps.push('0 0.29 0.678 rg');
-  currentOps.push(`${marginX} ${y - 32} 6 32 re f`);
-  currentOps.push(`BT /F2 8.5 Tf ${marginX + 14} ${y - 13} Td (PREFERRED CONTACT TIME / BEST TIME TO REACH:) Tj ET`);
-  currentOps.push(
-    `BT /F2 10 Tf ${marginX + 14} ${y - 26} Td (${pdfSafe(preferredContactTime).slice(0, 82)}) Tj ET`
+  const drawHeader = async (isContinuation: boolean) => {
+    page.drawRectangle({
+      x: marginX,
+      y: pageH - 82,
+      width: contentW,
+      height: 56,
+      color: ROYAL_BLUE,
+    });
+    const titleStr = `${pdfTr.pdfHeaderOrg} | ${pdfTr.pdfHeaderTitle}`;
+    await drawText(
+      page,
+      titleStr,
+      marginX + 14,
+      pageH - 49,
+      12.5,
+      true,
+      true,
+      contentW - 28,
+      isRtl
+    );
+    const subStr = isContinuation
+      ? `${pdfTr.pdfContinuedLabel} | ${pdfTr.pdfParentIdLabel}: ${norm.id} | ${localizeVal(norm.parentFullName)}`
+      : `${pdfTr.pdfParentIdLabel}: ${norm.id} | ${localizedStatus} | ${preferredContactTime}`;
+    await drawText(
+      page,
+      subStr,
+      marginX + 14,
+      pageH - 68,
+      8.5,
+      false,
+      true,
+      contentW - 28,
+      isRtl
+    );
+    y = pageH - 96;
+  };
+
+  const ensureSpace = async (neededH: number) => {
+    if (y - neededH < 48) {
+      page = pdfDoc.addPage([pageW, pageH]);
+      await drawHeader(true);
+    }
+  };
+
+  await drawHeader(false);
+
+  // Preferred Contact Time strip on page 1
+  page.drawRectangle({
+    x: marginX,
+    y: y - 34,
+    width: contentW,
+    height: 34,
+    color: WHITE,
+    borderColor: ROYAL_BLUE,
+    borderWidth: 1.5,
+  });
+  page.drawRectangle({
+    x: isRtl ? marginX + contentW - 6 : marginX,
+    y: y - 34,
+    width: 6,
+    height: 34,
+    color: ROYAL_BLUE,
+  });
+  await drawText(
+    page,
+    pdfTr.pdfPreferredContactBanner,
+    marginX + 14,
+    y - 13,
+    8.5,
+    true,
+    false,
+    contentW - 28,
+    isRtl
   );
-  y -= 44;
+  await drawText(
+    page,
+    preferredContactTime,
+    marginX + 14,
+    y - 27,
+    10,
+    true,
+    false,
+    contentW - 28,
+    isRtl
+  );
+  y -= 46;
 
   for (const sec of sections) {
-    ensureSpace(46);
-    // Section bar in #004AAD with white bold text
-    currentOps.push('0 0.29 0.678 rg');
-    currentOps.push(`${marginX} ${y - 18} ${contentW} 18 re f`);
-    currentOps.push('1 1 1 rg');
-    currentOps.push(`BT /F2 9.5 Tf ${marginX + 10} ${y - 13} Td (${pdfSafe(sec.title)}) Tj ET`);
-    y -= 24;
+    await ensureSpace(46);
+    page.drawRectangle({
+      x: marginX,
+      y: y - 19,
+      width: contentW,
+      height: 19,
+      color: ROYAL_BLUE,
+    });
+    await drawText(
+      page,
+      sec.title,
+      marginX + 10,
+      y - 13.5,
+      9.2,
+      true,
+      true,
+      contentW - 20,
+      isRtl
+    );
+    y -= 23;
 
     for (const row of sec.rows) {
-      const wrapped = wrapLines(row.value || 'Not specified', valueMaxChars);
-      const rowH = Math.max(16, wrapped.length * 11.5 + 5);
-      ensureSpace(rowH + 4);
+      const valWrapped = wrapLines(row.value || pdfTr.pdfNotSpecified, 8.8, Boolean(row.highlight), valueW);
+      const lblWrapped = wrapLines(row.label, 8.2, true, labelW - 14);
+      const lineCount = Math.max(valWrapped.length, lblWrapped.length);
+      const rowH = Math.max(17, lineCount * 12 + 6);
+      await ensureSpace(rowH + 4);
 
       if (row.highlight) {
-        currentOps.push('0 0.29 0.678 RG');
-        currentOps.push('1 w');
-        currentOps.push(`${marginX} ${y - rowH + 2} ${contentW} ${rowH} re S`);
+        page.drawRectangle({
+          x: marginX,
+          y: y - rowH + 2,
+          width: contentW,
+          height: rowH,
+          color: WHITE,
+          borderColor: ROYAL_BLUE,
+          borderWidth: 1,
+        });
       }
 
-      // Label (#004AAD bold)
-      currentOps.push('0 0.29 0.678 rg');
-      currentOps.push(`BT /F2 8.5 Tf ${marginX + 8} ${y - 10} Td (${pdfSafe(row.label)}) Tj ET`);
+      const labelX = isRtl ? marginX + contentW - labelW + 4 : marginX + 8;
+      const valueX = isRtl ? marginX + 8 : marginX + labelW;
 
-      // Value
-      const valFont = row.highlight ? '/F2' : '/F1';
-      currentOps.push('0 0.29 0.678 rg');
-      wrapped.forEach((line, idx) => {
-        currentOps.push(
-          `BT ${valFont} 8.8 Tf ${marginX + labelW} ${y - 10 - idx * 11.5} Td (${line}) Tj ET`
+      for (let idx = 0; idx < lblWrapped.length; idx++) {
+        await drawText(
+          page,
+          lblWrapped[idx],
+          labelX,
+          y - 11 - idx * 12,
+          8.2,
+          true,
+          false,
+          labelW - 14,
+          isRtl
         );
-      });
+      }
 
-      // Subtle divider line in #004AAD
+      for (let idx = 0; idx < valWrapped.length; idx++) {
+        await drawText(
+          page,
+          valWrapped[idx],
+          valueX,
+          y - 11 - idx * 12,
+          8.8,
+          Boolean(row.highlight),
+          false,
+          valueW,
+          isRtl
+        );
+      }
+
       if (!row.highlight) {
-        currentOps.push('0 0.29 0.678 RG');
-        currentOps.push('0.25 w');
-        currentOps.push(`${marginX} ${y - rowH + 2} m ${marginX + contentW} ${y - rowH + 2} l S`);
+        page.drawLine({
+          start: { x: marginX, y: y - rowH + 2 },
+          end: { x: marginX + contentW, y: y - rowH + 2 },
+          thickness: 0.35,
+          color: ROYAL_BLUE,
+        });
       }
 
       y -= rowH + 2;
@@ -376,62 +674,31 @@ export function buildParentRegistrationPdfBytes(
     y -= 8;
   }
 
-  finalizePage();
-
-  // Assemble PDF objects (multi-page capable)
-  const objects: string[] = [];
-  const pageObjNums: number[] = [];
-  const fontRegularNum = 3;
-  const fontBoldNum = 4;
-
-  // Placeholder for catalog (1) and pages (2)
-  objects.push(''); // 1
-  objects.push(''); // 2
-  objects.push('3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n');
-  objects.push('4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n');
-
-  for (const ops of pages) {
-    const stream = ops.join('\n');
-    const contentNum = objects.length + 1;
-    objects.push(
-      `${contentNum} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj\n`
-    );
-    const pageNum = objects.length + 1;
-    pageObjNums.push(pageNum);
-    objects.push(
-      `${pageNum} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /Font << /F1 ${fontRegularNum} 0 R /F2 ${fontBoldNum} 0 R >> >> /Contents ${contentNum} 0 R >>\nendobj\n`
-    );
+  // Branded footer across all pages
+  const allPages = pdfDoc.getPages();
+  const totalPages = allPages.length;
+  const stampDate = new Date().toISOString().replace('T', ' ').slice(0, 16);
+  for (let i = 0; i < totalPages; i++) {
+    const p = allPages[i];
+    p.drawLine({
+      start: { x: marginX, y: 36 },
+      end: { x: pageW - marginX, y: 36 },
+      thickness: 1.2,
+      color: ROYAL_BLUE,
+    });
+    const footerTxt = `${pdfTr.pdfFooterOrg} | ${pdfTr.pdfGeneratedLabel}: ${stampDate} | ${pdfTr.pdfPageLabel} ${i + 1} / ${totalPages}`;
+    await drawText(p, footerTxt, marginX, 23, 7.8, true, false, contentW, isRtl);
   }
 
-  objects[0] = '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n';
-  objects[1] = `2 0 obj\n<< /Type /Pages /Kids [${pageObjNums.map((n) => `${n} 0 R`).join(' ')}] /Count ${pageObjNums.length} >>\nendobj\n`;
-
-  let pdf = '%PDF-1.4\n';
-  const offsets: number[] = [0];
-  for (const obj of objects) {
-    offsets.push(pdf.length);
-    pdf += obj;
-  }
-  const xrefStart = pdf.length;
-  pdf += `xref\n0 ${objects.length + 1}\n`;
-  pdf += '0000000000 65535 f \n';
-  for (let i = 1; i <= objects.length; i++) {
-    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
-  }
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
-
-  const bytes = new Uint8Array(pdf.length);
-  for (let i = 0; i < pdf.length; i++) {
-    bytes[i] = pdf.charCodeAt(i) & 0xff;
-  }
-  return bytes;
+  return await pdfDoc.save();
 }
 
-export function createParentRegistrationPdfBlob(
+export async function createParentRegistrationPdfBlob(
   record: Partial<ParentRegistration19> & Record<string, any>,
-  index?: number
-): Blob {
-  const bytes = buildParentRegistrationPdfBytes(record, index);
+  indexOrOpts?: number | ParentPdfRenderOptions,
+  maybeOpts?: ParentPdfRenderOptions
+): Promise<Blob> {
+  const bytes = await buildParentRegistrationPdfBytes(record, indexOrOpts, maybeOpts);
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return new Blob([copy], { type: 'application/pdf' });
@@ -468,10 +735,12 @@ export function revokeAllParentPdfBlobUrls(): void {
   parentPdfBlobCache.clear();
 }
 
-export function createFreshParentPdfBlobUrl(
+export async function createFreshParentPdfBlobUrl(
   record: Partial<ParentRegistration19> & Record<string, any>,
-  index?: number
-): { url: string; fileName: string } {
+  indexOrOpts?: number | ParentPdfRenderOptions,
+  maybeOpts?: ParentPdfRenderOptions
+): Promise<{ url: string; fileName: string }> {
+  const { index } = resolveArgs(indexOrOpts, maybeOpts);
   const norm = normalizeParentExportRecord(record, index);
   const stableId = String(record?.uid || record?.id || '').trim() || `idx_${index ?? 0}`;
   const displayPart = String(record?.displayId || norm.id || '').trim();
@@ -481,19 +750,21 @@ export function createFreshParentPdfBlobUrl(
   if (Array.isArray(record?.previousDisplayIds)) {
     record.previousDisplayIds.forEach((oldId: any) => revokeParentPdfBlobUrl(String(oldId || '')));
   }
-  const blob = createParentRegistrationPdfBlob(record, index);
+  const blob = await createParentRegistrationPdfBlob(record, indexOrOpts, maybeOpts);
   const url = URL.createObjectURL(blob);
   parentPdfBlobCache.set(key, url);
   return { url, fileName: buildParentPdfFileName(record, index) };
 }
 
-export function downloadParentRegistrationPdf(
+export async function downloadParentRegistrationPdf(
   record: Partial<ParentRegistration19> & Record<string, any>,
-  index?: number
-): { ok: boolean; fileName: string } {
+  indexOrOpts?: number | ParentPdfRenderOptions,
+  maybeOpts?: ParentPdfRenderOptions
+): Promise<{ ok: boolean; fileName: string }> {
+  const { index } = resolveArgs(indexOrOpts, maybeOpts);
   const fileName = buildParentPdfFileName(record, index);
   try {
-    const blob = createParentRegistrationPdfBlob(record, index);
+    const blob = await createParentRegistrationPdfBlob(record, indexOrOpts, maybeOpts);
     if (!blob || blob.size === 0) return { ok: false, fileName };
     const ok = triggerSafeBlobDownload(blob, fileName);
     return { ok, fileName };

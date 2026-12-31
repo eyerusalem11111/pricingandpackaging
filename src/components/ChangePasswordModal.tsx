@@ -258,11 +258,17 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
 
     // Verify current password strictly against unified server authority & stored account credentials
     const normalized = userEmail.trim().toLowerCase();
-    const serverCred = await fetchServerCredential(normalized);
+    const serverCred = await fetchServerCredential(normalized, { userInitiatedSubmit: true });
     let storedPass =
       serverCred?.password ||
       localStorage.getItem(`ador_password_${normalized}`) ||
       localStorage.getItem(`ador_password_${userEmail}`);
+
+    if (!storedPass && (serverCred?.timedOut || serverCred?.connectionError)) {
+      const authTr = await import('../data/authTranslations').then(m => m.getAuthTranslations(language));
+      setErrorMsg(authTr.connectionTimedOutRetry);
+      return;
+    }
 
     // Also check role collections in localStorage if not yet stored under ador_password_
     if (!storedPass) {

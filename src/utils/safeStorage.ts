@@ -497,6 +497,64 @@ export function readRoleSessionState(role?: string | null): { user: any; token: 
   }
 }
 
+function tokenMatchesExpectedAccount(
+  token: string,
+  normRole: SessionRoleType,
+  expectedUserId?: string | null,
+  expectedEmail?: string | null,
+  slotUser?: { id?: string; email?: string } | null
+): boolean {
+  const cleanTok = String(token || '').trim();
+  if (!cleanTok) return false;
+  const cleanId = String(expectedUserId || '').trim().toLowerCase();
+  const cleanEmail = String(expectedEmail || '').trim().toLowerCase();
+  const slotEmail = String(slotUser?.email || '').trim().toLowerCase();
+  const slotId = String(slotUser?.id || '').trim().toLowerCase();
+
+  if (cleanEmail && slotEmail && cleanEmail !== slotEmail) {
+    return false;
+  }
+  if (!cleanEmail && cleanId && slotId && cleanId !== slotId) {
+    return false;
+  }
+  // Check embedded userId prefix inside `ador-sess-${role}-${userId}-...` tokens
+  const prefix = `ador-sess-${normRole}-`;
+  if (cleanTok.toLowerCase().startsWith(prefix)) {
+    const remainder = cleanTok.slice(prefix.length);
+    const embeddedId = String(remainder.split('-')[0] || '').trim().toLowerCase();
+    if (cleanId && embeddedId && embeddedId !== 'u' && embeddedId !== cleanId) {
+      // Only permit embedded ID difference when slot explicitly confirms the exact same email promoted sequentially
+      if (!(cleanEmail && slotEmail && cleanEmail === slotEmail)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function clearAllRoleSessionTokens(): void {
+  if (typeof window === 'undefined') return;
+  const keys = [
+    AUTH_SESSION_TOKEN_KEY,
+    TAB_SESSION_BINDING_KEY,
+    'ador_role_session_tutor',
+    'ador_role_session_parent',
+    'ador_role_session_admin',
+    'ador_role_token_tutor',
+    'ador_role_token_parent',
+    'ador_role_token_admin',
+  ];
+  for (const k of keys) {
+    memoryFallback.delete(k);
+    try {
+      window.sessionStorage?.removeItem(k);
+    } catch {}
+    try {
+      rawDirectRemoveItem(k);
+    } catch {}
+  }
+}
+
 export function writeRoleSessionState(
   user: any,
   token?: string,
@@ -525,14 +583,46 @@ export function writeRoleSessionState(
     bindingRole === normRole &&
     ((email && bindingEmail && email === bindingEmail) ||
       (!email && !bindingEmail && userId && binding?.userId && userId.toLowerCase() === binding.userId.toLowerCase()));
-  const existingToken = options?.forceNewToken
+
+  if (!sameGlobalAccount) {
+    memoryFallback.delete(AUTH_SESSION_TOKEN_KEY);
+    memoryFallback.delete(TAB_SESSION_BINDING_KEY);
+    try {
+      window.sessionStorage?.removeItem(AUTH_SESSION_TOKEN_KEY);
+      window.sessionStorage?.removeItem(TAB_SESSION_BINDING_KEY);
+    } catch {}
+  }
+  if (!sameSlotAccount || options?.forceNewToken) {
+    if (tokKey) {
+      memoryFallback.delete(tokKey);
+      try {
+        window.sessionStorage?.removeItem(tokKey);
+      } catch {}
+    }
+    if (!sameSlotAccount && slotKey) {
+      memoryFallback.delete(slotKey);
+      try {
+        window.sessionStorage?.removeItem(slotKey);
+      } catch {}
+    }
+  }
+
+  let existingToken = options?.forceNewToken
     ? ''
-    : (tokKey && sameSlotAccount ? (memoryFallback.get(tokKey) ?? window.sessionStorage?.getItem(tokKey)) : '') ||
+    : (tokKey && sameSlotAccount ? (memoryFallback.get(tokKey) ?? window.sessionStorage?.getItem(tokKey) ?? '') : '') ||
       (sameGlobalAccount
         ? memoryFallback.get(AUTH_SESSION_TOKEN_KEY) || window.sessionStorage?.getItem(AUTH_SESSION_TOKEN_KEY) || ''
         : '');
+  if (existingToken && !tokenMatchesExpectedAccount(existingToken, normRole, userId, email, sameSlotAccount ? existingSlot?.user : null)) {
+    existingToken = '';
+  }
+  const explicitToken = String(token || '').trim();
+  const safeExplicitToken =
+    explicitToken && tokenMatchesExpectedAccount(explicitToken, normRole, userId, email, sameSlotAccount ? existingSlot?.user : null)
+      ? explicitToken
+      : '';
   const resolvedToken =
-    String(token || '').trim() ||
+    safeExplicitToken ||
     existingToken ||
     `ador-sess-${normRole}-${userId || 'u'}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
@@ -573,22 +663,48 @@ export function writeRoleSessionState(
   return resolvedToken;
 }
 
-export function getRoleSessionToken(role?: string | null): string {
+export function getRoleSessionToken(
+  role?: string | null,
+  expectedUserId?: string | null,
+  expectedEmail?: string | null
+): string {
   if (typeof window === 'undefined') return '';
-  const tokKey = getRoleSessionTokenKey(role);
-  if (tokKey) {
-    const roleTok = memoryFallback.get(tokKey) ?? window.sessionStorage?.getItem(tokKey);
-    if (roleTok) return String(roleTok).trim();
-  }
-  const binding = readTabSessionBinding();
   const norm = normalizeSessionRole(role);
+  const tokKey = getRoleSessionTokenKey(role);
+  const slot = norm ? readRoleSessionState(norm) : null;
+  const binding = readTabSessionBinding();
+
+  const validateCandidate = (tok: string | null | undefined, ownerUser: { id?: string; email?: string } | null): string => {
+    const clean = String(tok || '').trim();
+    if (!clean) return '';
+    if (!norm) return clean;
+    if (!tokenMatchesExpectedAccount(clean, norm, expectedUserId, expectedEmail, ownerUser)) {
+      return '';
+    }
+    return clean;
+  };
+
+  if (tokKey && norm) {
+    const roleTok = memoryFallback.get(tokKey) ?? window.sessionStorage?.getItem(tokKey);
+    const validRoleTok = validateCandidate(roleTok, slot?.user || (binding && binding.role === norm ? { id: binding.userId, email: binding.email } : null));
+    if (validRoleTok) return validRoleTok;
+    if (roleTok) {
+      // Purge stale cross-account token immediately so it can never leak into ador_get_state
+      memoryFallback.delete(tokKey);
+      try {
+        window.sessionStorage?.removeItem(tokKey);
+      } catch {}
+    }
+  }
   if (binding && binding.token && (!norm || binding.role === norm)) {
-    return binding.token;
+    const validBindingTok = validateCandidate(binding.token, { id: binding.userId, email: binding.email });
+    if (validBindingTok) return validBindingTok;
   }
   try {
     const activeTok = memoryFallback.get(AUTH_SESSION_TOKEN_KEY) ?? window.sessionStorage?.getItem(AUTH_SESSION_TOKEN_KEY);
     if (activeTok && (!norm || !binding || binding.role === norm)) {
-      return String(activeTok).trim();
+      const validActiveTok = validateCandidate(activeTok, binding && (!norm || binding.role === norm) ? { id: binding.userId, email: binding.email } : slot?.user || null);
+      if (validActiveTok) return validActiveTok;
     }
   } catch {}
   return '';
@@ -612,7 +728,83 @@ export function clearRoleSessionState(role?: string | null): void {
         window.sessionStorage?.removeItem(tokKey);
       } catch {}
     }
+    const binding = readTabSessionBinding();
+    if (binding && normalizeSessionRole(binding.role) === norm) {
+      memoryFallback.delete(AUTH_SESSION_TOKEN_KEY);
+      memoryFallback.delete(TAB_SESSION_BINDING_KEY);
+      try {
+        window.sessionStorage?.removeItem(AUTH_SESSION_TOKEN_KEY);
+        window.sessionStorage?.removeItem(TAB_SESSION_BINDING_KEY);
+      } catch {}
+    }
   }
+}
+
+/**
+ * Purges cached credentials, role hints, avatars, and UID-scoped keys bound to a stale/old
+ * Firebase or account UID during UID migration so recycled slot IDs never read old credentials.
+ */
+export function clearStaleUidCredentialsAndFlags(
+  staleUids: Array<string | undefined | null>,
+  options?: { preserveKeys?: string[] }
+): void {
+  if (typeof window === 'undefined' || !Array.isArray(staleUids)) return;
+  const targets = Array.from(
+    new Set(staleUids.map((u) => String(u || '').trim()).filter(Boolean))
+  );
+  if (targets.length === 0) return;
+
+  const preserve = new Set((options?.preserveKeys || []).map((k) => String(k || '').trim()));
+  const keysToDelete = new Set<string>();
+  const prefixes: string[] = [];
+
+  for (const rawUid of targets) {
+    const low = rawUid.toLowerCase();
+    for (const candidate of new Set([rawUid, low])) {
+      keysToDelete.add(`ador_password_${candidate}`);
+      keysToDelete.add(`ador_user_role_${candidate}`);
+      keysToDelete.add(`ador_tutor_avatar_${candidate}`);
+      keysToDelete.add(`ador_parent_avatar_${candidate}`);
+      keysToDelete.add(`ador_admin_avatar_${candidate}`);
+      keysToDelete.add(`ador_dash_snapshot_${candidate}`);
+      keysToDelete.add(`ador_assessment_cache_${candidate}`);
+      prefixes.push(`ador:${candidate}:`);
+    }
+  }
+
+  const matchesStaleKey = (k: string): boolean => {
+    if (!k || preserve.has(k)) return false;
+    if (keysToDelete.has(k)) return true;
+    const kLow = k.toLowerCase();
+    if (keysToDelete.has(kLow)) return true;
+    return prefixes.some((p) => kLow.startsWith(p.toLowerCase()));
+  };
+
+  for (const mk of Array.from(memoryFallback.keys())) {
+    if (matchesStaleKey(mk)) {
+      memoryFallback.delete(mk);
+    }
+  }
+  try {
+    if (window.localStorage) {
+      const lsRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k && matchesStaleKey(k)) lsRemove.push(k);
+      }
+      lsRemove.forEach((k) => rawDirectRemoveItem(k));
+    }
+  } catch {}
+  try {
+    if (window.sessionStorage) {
+      const ssRemove: string[] = [];
+      for (let i = 0; i < window.sessionStorage.length; i++) {
+        const k = window.sessionStorage.key(i);
+        if (k && matchesStaleKey(k)) ssRemove.push(k);
+      }
+      ssRemove.forEach((k) => window.sessionStorage.removeItem(k));
+    }
+  } catch {}
 }
 
 function readCookieBackup(key: string): string | null {
@@ -1101,13 +1293,80 @@ function lookupTombstoneTimestamp(candidateId: string, map: Record<string, numbe
   return maxTs;
 }
 
+export function isSoftDeletedOrArchivedRecord(rec: any): boolean {
+  if (!rec || typeof rec !== 'object') return false;
+  if (Boolean(rec.deletedAt) || rec.isDeleted === true || rec.deleted === true || rec.archived === true) {
+    return true;
+  }
+  const status = String(rec.status || '').trim().toLowerCase();
+  const profileStatus = String(rec.profileStatus || '').trim().toUpperCase();
+  return (
+    status === 'deleted' ||
+    status === 'archived' ||
+    profileStatus === 'DELETED' ||
+    profileStatus === 'ARCHIVED'
+  );
+}
+
 export function isRecordDeletedByMap(item: any, deletedMap?: Record<string, number>): boolean {
   if (!item || typeof item !== 'object') return false;
-  if (String(item.status || '').trim().toLowerCase() === 'deleted' || Boolean(item.deletedAt)) {
+  if (isSoftDeletedOrArchivedRecord(item)) {
     return true;
   }
   const map = deletedMap || getPersistedDeletedIds();
   if (!map || Object.keys(map).length === 0) return false;
+  const itemEmail = String(item.email || item.parentEmail || item.tutorEmail || '').trim().toLowerCase();
+  const itemFbUid = String(item.firebaseUid || item.authUid || '').trim();
+  const restoredAt = Number(item.restoredAt || 0);
+  const approvedAt = Number(item.approvedAt || 0);
+  const createdAt = Number(item.createdAt || 0);
+  const updatedAt = Number(item.updatedAt || 0);
+
+  let deletedAccountsById: Record<string, any> | null = null;
+  if ((itemEmail || itemFbUid) && typeof window !== 'undefined') {
+    try {
+      const rawAccounts = memoryFallback.get('ador_deleted_accounts') ?? rawDirectGetItem('ador_deleted_accounts');
+      if (rawAccounts) {
+        const parsedAccounts = JSON.parse(rawAccounts);
+        if (parsedAccounts && typeof parsedAccounts === 'object' && !Array.isArray(parsedAccounts)) {
+          deletedAccountsById = parsedAccounts;
+        }
+      }
+    } catch {}
+  }
+
+  const effectiveFreshTs = Math.max(restoredAt, approvedAt, createdAt, updatedAt);
+  // Check exact immutable auth identity (firebaseUid) & exact email tombstones directly first
+  const directIdentityCandidates = [itemEmail, itemFbUid, itemFbUid ? `uid:${itemFbUid}` : ''].filter(Boolean);
+  let directEmailDeleted = false;
+  let directFbUidDeleted = false;
+  for (const ident of directIdentityCandidates) {
+    const delAt = lookupTombstoneTimestamp(ident, map);
+    if (delAt > 0 && effectiveFreshTs <= delAt) {
+      if (ident === itemEmail) directEmailDeleted = true;
+      if (ident === itemFbUid || ident === `uid:${itemFbUid}`) directFbUidDeleted = true;
+      return true;
+    }
+  }
+  if (deletedAccountsById) {
+    if (itemEmail) {
+      const emEntry = deletedAccountsById[itemEmail];
+      const emDelAt = Number(emEntry?.deletedAt || 0);
+      if (emDelAt > 0 && effectiveFreshTs <= emDelAt) {
+        directEmailDeleted = true;
+        return true;
+      }
+    }
+    if (itemFbUid) {
+      const uidEntry = deletedAccountsById[`uid:${itemFbUid.toLowerCase()}`];
+      const uidDelAt = Number(uidEntry?.deletedAt || 0);
+      if (uidDelAt > 0 && effectiveFreshTs <= uidDelAt) {
+        directFbUidDeleted = true;
+        return true;
+      }
+    }
+  }
+
   const candidates = [
     item.id,
     item.parentId,
@@ -1128,35 +1387,37 @@ export function isRecordDeletedByMap(item: any, deletedMap?: Record<string, numb
   ]
     .map((v) => String(v || '').trim())
     .filter(Boolean);
-  let deletedAccountsById: Record<string, any> | null = null;
-  const itemEmail = String(item.email || item.parentEmail || item.tutorEmail || '').trim().toLowerCase();
-  if (itemEmail && typeof window !== 'undefined') {
-    try {
-      const rawAccounts = memoryFallback.get('ador_deleted_accounts') ?? rawDirectGetItem('ador_deleted_accounts');
-      if (rawAccounts) {
-        const parsedAccounts = JSON.parse(rawAccounts);
-        if (parsedAccounts && typeof parsedAccounts === 'object' && !Array.isArray(parsedAccounts)) {
-          deletedAccountsById = parsedAccounts;
-        }
-      }
-    } catch {}
-  }
 
   // Allow explicit restoration (`restoredAt`), explicit approval (`approvedAt`), or brand-new post-deletion registrations (`createdAt > delAt`), while blocking old stale copies.
-  const restoredAt = Number(item.restoredAt || 0);
-  const approvedAt = Number(item.approvedAt || 0);
-  const createdAt = Number(item.createdAt || 0);
   for (const cid of candidates) {
     const delAt = lookupTombstoneTimestamp(cid, map);
     if (delAt > 0 && restoredAt <= delAt && approvedAt <= delAt && !(createdAt > delAt)) {
-      // Sequential IDs (e.g. AT001/AP001) can be reused by a different active account after deletion;
-      // if ador_deleted_accounts explicitly binds this sequential ID tombstone to a different email, do NOT hide this active account.
-      if (itemEmail && deletedAccountsById) {
+      const isSequentialSlotId = /^(?:AT|AP)[-_]?\d+$/i.test(cid);
+      // Sequential IDs (e.g. AT001/AP001) can be reused/adapted by a different active account after deletion;
+      // if ador_deleted_accounts binds this sequential ID tombstone to a different email or firebaseUid,
+      // OR if this active record was updated after the old slot tombstone without its own email/uid being deleted,
+      // do NOT hide this active account.
+      if (deletedAccountsById) {
         const idEntry = deletedAccountsById[`id:${cid.toLowerCase()}`];
-        const entryEmail = String(idEntry?.email || '').trim().toLowerCase();
-        if (entryEmail && entryEmail !== itemEmail) {
-          continue;
+        if (idEntry) {
+          const entryEmail = String(idEntry?.email || '').trim().toLowerCase();
+          const entryFbUid = String(idEntry?.firebaseUid || '').trim();
+          if (itemEmail && entryEmail && entryEmail !== itemEmail) {
+            continue;
+          }
+          if (itemFbUid && entryFbUid && entryFbUid !== itemFbUid) {
+            continue;
+          }
         }
+      }
+      if (
+        isSequentialSlotId &&
+        updatedAt > delAt &&
+        itemEmail &&
+        !directEmailDeleted &&
+        !directFbUidDeleted
+      ) {
+        continue;
       }
       return true;
     }

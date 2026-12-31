@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type {
   ParentRegistration19,
+  PricingCatalogConfig,
   SupportedLanguage,
   TutorProfile,
   TutorRegistration21,
@@ -26,12 +27,14 @@ import {
 import { getRegisteredParentsTranslations } from '../data/registeredParentsTranslations';
 import { getRegisteredTutorsTableTranslations } from '../data/registeredTutorsTableTranslations';
 import { getParentStep3Translations } from '../data/parentStep3Translations';
+import { getParentPdfAndSwitchTranslations } from '../data/parentPdfAndSwitchTranslations';
 import { getDisplayParentId, getDisplayTutorId } from '../utils/idGenerator';
 import { normalizeParentExportRecord } from '../utils/parentExportNormalizer';
 import {
   resolveParentCurriculumSummary,
   resolvePreferredContactTime,
 } from '../utils/parentDetailsPdf';
+import { resolveParentPackageSummary } from '../utils/parentPackageSummary';
 import { resolveTutorPhones } from '../utils/tutorDetailsPdf';
 import {
   collectAllTutorFiles,
@@ -492,6 +495,7 @@ export interface InAppPdfPreviewModalProps {
   recordName?: string;
   fileName: string;
   language: SupportedLanguage;
+  pricingCatalog?: PricingCatalogConfig | null;
   previewData?: PdfPreviewData | null;
   pdfByteLength?: number;
   isValidPdf?: boolean;
@@ -553,6 +557,7 @@ export const InAppPdfPreviewModal: React.FC<InAppPdfPreviewModalProps> = ({
   recordName,
   fileName,
   language,
+  pricingCatalog,
   previewData,
   pdfByteLength,
   isValidPdf,
@@ -563,6 +568,7 @@ export const InAppPdfPreviewModal: React.FC<InAppPdfPreviewModalProps> = ({
   const parentTr = useMemo(() => getRegisteredParentsTranslations(language), [language]);
   const tutorTr = useMemo(() => getRegisteredTutorsTableTranslations(language), [language]);
   const step3Tr = useMemo(() => getParentStep3Translations(language), [language]);
+  const pdfTr = useMemo(() => getParentPdfAndSwitchTranslations(language), [language]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -596,6 +602,8 @@ export const InAppPdfPreviewModal: React.FC<InAppPdfPreviewModalProps> = ({
     const statusLabel = getLocalizedStatusPill(statusRaw, language);
     const monthlyFee = cleanDisplay(p.monthlyFee, parentTr.notSpecified);
     const nextDueDate = cleanDisplay(p.nextDueDate, parentTr.notSpecified);
+
+    const pkgSummary = resolveParentPackageSummary(p, language, pricingCatalog);
 
     return {
       shortId,
@@ -637,8 +645,9 @@ export const InAppPdfPreviewModal: React.FC<InAppPdfPreviewModalProps> = ({
       monthlyFee,
       nextDueDate,
       notes: cleanDisplay(norm.additionalNotes, parentTr.notSpecified),
+      pkgSummary,
     };
-  }, [previewData, language, parentTr, step3Tr]);
+  }, [previewData, language, pricingCatalog, parentTr, step3Tr]);
 
   const tutorSheet = useMemo(() => {
     if (!previewData || previewData.kind !== 'tutor') return null;
@@ -962,6 +971,44 @@ export const InAppPdfPreviewModal: React.FC<InAppPdfPreviewModalProps> = ({
                     <SheetRow label={parentTr.monthlyFeeLabel} value={parentSheet.monthlyFee} />
                     <SheetRow label={parentTr.nextDueDateLabel} value={parentSheet.nextDueDate} />
                     <SheetRow label={parentTr.notesLabel} value={parentSheet.notes} />
+                  </SheetSection>
+
+                  <SheetSection title={pdfTr.pdfSection5PackageTitle}>
+                    <SheetRow
+                      label={pdfTr.pdfSelectedPackageLabel}
+                      value={parentSheet.pkgSummary.selectedPackageTitle}
+                      emphasize
+                    />
+                    <SheetRow
+                      label={pdfTr.pdfServiceCategoryLabel}
+                      value={parentSheet.pkgSummary.serviceCategoryLabel}
+                    />
+                    <SheetRow
+                      label={pdfTr.pdfCurriculumLevelLabel}
+                      value={parentSheet.pkgSummary.curriculumLevelCombined}
+                    />
+                    <SheetRow
+                      label={pdfTr.pdfQuotedFeeLabel}
+                      value={parentSheet.pkgSummary.quotedFeeFormatted}
+                      emphasize
+                    />
+                    <SheetRow
+                      label={pdfTr.pdfBillingUnitNoteLabel}
+                      value={parentSheet.pkgSummary.billingUnitConfirmationNote}
+                    />
+                    <SheetRow
+                      label={pdfTr.pdfPaymentRoutingLabel}
+                      value={parentSheet.pkgSummary.paymentRouting}
+                    />
+                    <SheetRow
+                      label={pdfTr.pdfReplacementPolicyLabel}
+                      value={parentSheet.pkgSummary.replacementPolicy}
+                    />
+                    <SheetRow
+                      label={pdfTr.pdfSwitchRequestStatusLabel}
+                      value={parentSheet.pkgSummary.latestSwitchStatusLabel}
+                      emphasize={Boolean(parentSheet.pkgSummary.latestSwitchStatusRaw)}
+                    />
                   </SheetSection>
                 </>
               )}

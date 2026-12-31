@@ -15,9 +15,11 @@ import {
   GraduationCap,
   Image as ImageIcon,
   KeyRound,
+  Layers,
   LogOut,
   Mail,
   MessageSquare,
+  Package,
   Pencil,
   Plus,
   RefreshCw,
@@ -48,6 +50,7 @@ import type {
   ParentRegistration19,
   PaymentNotificationRecord,
   PaymentRecord,
+  PricingCatalogConfig,
   SubAdminUser,
   SupportedLanguage,
   TutorInterviewStatus,
@@ -56,6 +59,11 @@ import type {
   TutorRegistration21,
   TutoringJob,
 } from '../types';
+import { getPricingTranslations } from '../data/pricingTranslations';
+import { getParentPdfAndSwitchTranslations } from '../data/parentPdfAndSwitchTranslations';
+import { normalizeSwitchStatusCategory } from '../utils/parentPackageSummary';
+import { AdminPricingPackagesDesk } from './AdminPricingPackagesDesk';
+import { AdminPackageRequestsDesk } from './AdminPackageRequestsDesk';
 import {
   ADMIN_DESK_TO_SLUG,
   type AdminDeskTab,
@@ -253,6 +261,11 @@ export interface AdminPortalProps {
   educationalBlogPosts: EducationalBlogPost[];
   onUpdateEducationalBlogPosts: (nextPosts: EducationalBlogPost[]) => void;
   onDeleteEducationalBlogPost: (postId: string) => void;
+  pricingCatalog?: PricingCatalogConfig;
+  onUpdatePricingCatalog?: (nextCatalog: PricingCatalogConfig) => Promise<void> | void;
+  onResetPricingCatalog?: () => Promise<void> | void;
+  onApprovePackageSwitch?: (parentId: string, adminNote?: string) => Promise<void> | void;
+  onDeclinePackageSwitch?: (parentId: string, adminNote?: string) => Promise<void> | void;
   onUpdateCurrentUser?: (updates: Partial<CurrentUser>) => void;
   onSwitchAdminDesignation: (designation: AdminDesignation) => void;
   onNavigateToWebsite: () => void;
@@ -304,6 +317,8 @@ const ALL_ADMIN_DESKS: AdminDeskTab[] = [
   'jobs',
   'payouts',
   'qualifications',
+  'pricing',
+  'package_requests',
   'blog',
   'roles',
   'online_tutoring',
@@ -321,6 +336,8 @@ export const ADMIN_ROLE_PERMISSIONS: Record<AdminDesignation, readonly AdminDesk
     'reports',
     'daily_reports',
     'qualifications',
+    'pricing',
+    'package_requests',
     'blog',
     'online_tutoring',
   ],
@@ -332,6 +349,8 @@ export const ADMIN_ROLE_PERMISSIONS: Record<AdminDesignation, readonly AdminDesk
     'service fees',
     'payouts',
     'reports',
+    'pricing',
+    'package_requests',
   ],
 
   // Operations Manager sees operational coordination desks (no sub-admin roles or restricted finance desks)
@@ -344,6 +363,8 @@ export const ADMIN_ROLE_PERMISSIONS: Record<AdminDesignation, readonly AdminDesk
     'tutor_inquiries',
     'jobs',
     'daily_reports',
+    'pricing',
+    'package_requests',
   ],
 
   // Secondary designation fallbacks
@@ -432,6 +453,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
     educationalBlogPosts,
     onUpdateEducationalBlogPosts,
     onDeleteEducationalBlogPost,
+    pricingCatalog,
+    onUpdatePricingCatalog,
+    onResetPricingCatalog,
+    onApprovePackageSwitch,
+    onDeclinePackageSwitch,
     onSwitchAdminDesignation,
     onNavigateToWebsite,
     onSignOut,
@@ -444,6 +470,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
   const cardTr = useMemo(() => getDashboardCardTranslations(langKey), [langKey]);
   const admTr = useMemo(() => getAdminMultilingualTranslations(langKey), [langKey]);
   const headerTr = useMemo(() => getAdminHeaderTranslations(langKey), [langKey]);
+  const prTr = useMemo(() => getPricingTranslations(langKey), [langKey]);
+  const pkgSwitchTr = useMemo(() => getParentPdfAndSwitchTranslations(langKey), [langKey]);
   const deskT = useMemo(() => getDeskLocalization(langKey), [langKey]);
   const regTutorTr = useMemo(() => getRegisteredTutorsTableTranslations(langKey), [langKey]);
   const interviewModalTr = useMemo(
@@ -913,6 +941,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
           return cardTr.kpiPayouts || 'Send Tutor Payouts';
         case 'qualifications':
           return 'Qualifications Review';
+        case 'pricing':
+          return prTr.deskTabLabel || 'Pricing & Packaging';
+        case 'package_requests':
+          return pkgSwitchTr.deskTabLabel || 'Packaging Requests';
         case 'blog':
           return 'Educational Blog';
         case 'roles':
@@ -921,7 +953,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
           return 'Online Tutoring Desk';
       }
     },
-    [admTr.tabDailyReports, admTr.tabParentQueries, admTutorInqTr.headerTitle, cardTr, deskT]
+    [
+      admTr.tabDailyReports,
+      admTr.tabParentQueries,
+      admTutorInqTr.headerTitle,
+      cardTr,
+      deskT,
+      pkgSwitchTr.deskTabLabel,
+      prTr.deskTabLabel,
+    ]
   );
 
   const getTabBadgeCount = useCallback(
@@ -955,6 +995,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
           return payouts.length;
         case 'qualifications':
           return pendingQualCount;
+        case 'pricing':
+          return pricingCatalog?.rateRows?.filter((r) => r.active !== false).length ?? 13;
+        case 'package_requests':
+          return parentRegistrations.filter(
+            (p) =>
+              Boolean(p?.packageSwitchRequest) &&
+              normalizeSwitchStatusCategory(p.packageSwitchRequest?.status) === 'pending'
+          ).length;
         case 'blog':
           return educationalBlogPosts.length;
         case 'roles':
@@ -971,11 +1019,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
       liveParentInquiries.length,
       liveTutorInquiries.length,
       onlineTutoringAssignments.length,
-      parentRegistrations.length,
+      parentRegistrations,
       parentRequests.length,
       payments.length,
       payouts.length,
       pendingQualCount,
+      pricingCatalog?.rateRows,
       reports.length,
       resignations.length,
       subAdmins.length,
@@ -1208,18 +1257,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
   }, []);
 
   const handleDownloadParentPdf = useCallback(
-    (p: ParentRegistration19, idx?: number) => {
-      const res = downloadParentRegistrationPdf(p as any, idx);
+    async (p: ParentRegistration19, idx?: number) => {
+      const res = await downloadParentRegistrationPdf(p as any, idx, {
+        language: langKey,
+        pricingCatalog,
+      });
       if (res.ok) toast('success', regParentTr.pdfGeneratedToast);
       else toast('error', regParentTr.pdfErrorToast);
     },
-    [regParentTr.pdfErrorToast, regParentTr.pdfGeneratedToast, toast]
+    [langKey, pricingCatalog, regParentTr.pdfErrorToast, regParentTr.pdfGeneratedToast, toast]
   );
 
   const handleViewParentPdf = useCallback(
-    (p: ParentRegistration19, idx?: number) => {
+    async (p: ParentRegistration19, idx?: number) => {
       try {
-        const bytes = buildParentRegistrationPdfBytes(p as any, idx);
+        const bytes = await buildParentRegistrationPdfBytes(p as any, idx, {
+          language: langKey,
+          pricingCatalog,
+        });
         const validPdf = hasPdfMagicHeader(bytes);
         if (!bytes || bytes.byteLength === 0 || !validPdf) {
           toast('error', regParentTr.pdfErrorToast);
@@ -1241,7 +1296,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
           previewData: { kind: 'parent', parent: p, rowIndex: idx },
           pdfByteLength: bytes.byteLength,
           isValidPdf: validPdf,
-          onDownload: () => handleDownloadParentPdf(p, idx),
+          onDownload: () => void handleDownloadParentPdf(p, idx),
         });
       } catch {
         toast('error', regParentTr.pdfErrorToast);
@@ -1251,6 +1306,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
       handleDownloadParentPdf,
       langKey,
       openPdfPreviewModal,
+      pricingCatalog,
       regParentTr.pdfErrorToast,
       regParentTr.pdfPreviewTitle,
       toast,
@@ -1775,6 +1831,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
     { desk: 'inquiries', title: admTr.kpiParentQueriesTitle || 'Parent Queries', count: liveParentInquiries.length, icon: <MessageSquare className="w-5 h-5" /> },
     { desk: 'tutor_inquiries', title: admTutorInqTr.headerTitle || 'Tutor Inquiries', count: liveTutorInquiries.length, icon: <MessageSquare className="w-5 h-5" /> },
     { desk: 'qualifications', title: getTabLabel('qualifications'), count: pendingQualCount, icon: <ClipboardCheck className="w-5 h-5" /> },
+    { desk: 'pricing', title: getTabLabel('pricing'), count: getTabBadgeCount('pricing'), icon: <Layers className="w-5 h-5" /> },
+    { desk: 'package_requests', title: getTabLabel('package_requests'), count: getTabBadgeCount('package_requests'), icon: <Package className="w-5 h-5" /> },
     { desk: 'jobs', title: deskT.tabJobs || 'Job Board Openings', count: jobs.length, icon: <Briefcase className="w-5 h-5" /> },
     { desk: 'resigned_tutors', title: deskT.tabResignedTutors || 'Tutor Resign Desk', count: resignations.length, icon: <UserMinus className="w-5 h-5" /> },
     { desk: 'blog', title: getTabLabel('blog'), count: educationalBlogPosts.length, icon: <BookOpen className="w-5 h-5" /> },
@@ -3953,6 +4011,57 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
           </div>
         );
 
+      /* ---------------- PRICING & PACKAGING MANAGER ---------------- */
+      case 'pricing':
+        return (
+          <div
+            data-desk-panel={ADMIN_DESK_TO_SLUG.pricing}
+            data-desk-label={getDeskDisplayLabel('admin', 'pricing')}
+            {...deskContextHandlers}
+          >
+            <AdminPricingPackagesDesk
+              pricingCatalog={pricingCatalog}
+              language={langKey}
+              onUpdatePricingCatalog={onUpdatePricingCatalog}
+              onResetPricingCatalog={onResetPricingCatalog}
+              deskHeaderRight={
+                <DeskCopyLinkButton
+                  isCopied={copiedDeskSlug === ADMIN_DESK_TO_SLUG.pricing}
+                  onCopy={() => handleCopyDeskLink('pricing')}
+                  deskLabel={getTabLabel('pricing')}
+                />
+              }
+            />
+          </div>
+        );
+
+      /* ---------------- PACKAGING SWITCH REQUESTS DESK ---------------- */
+      case 'package_requests':
+        return (
+          <div
+            data-desk-panel={ADMIN_DESK_TO_SLUG.package_requests}
+            data-desk-label={getDeskDisplayLabel('admin', 'package_requests')}
+            {...deskContextHandlers}
+          >
+            <AdminPackageRequestsDesk
+              parentRegistrations={parentRegistrations}
+              pricingCatalog={pricingCatalog}
+              language={langKey}
+              onApprovePackageSwitch={onApprovePackageSwitch}
+              onDeclinePackageSwitch={onDeclinePackageSwitch}
+              onViewParentPdf={(p, idx) => void handleViewParentPdf(p, idx)}
+              onDownloadParentPdf={(p, idx) => void handleDownloadParentPdf(p, idx)}
+              deskHeaderRight={
+                <DeskCopyLinkButton
+                  isCopied={copiedDeskSlug === ADMIN_DESK_TO_SLUG.package_requests}
+                  onCopy={() => handleCopyDeskLink('package_requests')}
+                  deskLabel={getTabLabel('package_requests')}
+                />
+              }
+            />
+          </div>
+        );
+
       default:
         return null;
     }
@@ -4526,6 +4635,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
         parent={selectedParentRecord?.parent || null}
         rowIndex={selectedParentRecord?.rowIndex}
         language={langKey}
+        pricingCatalog={pricingCatalog}
         onClose={() => setSelectedParentRef(null)}
         onEdit={(p) => {
           setSelectedParentRef(null);
@@ -5247,6 +5357,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = (props) => {
         recordName={pdfPreviewModal?.recordName}
         fileName={pdfPreviewModal?.fileName || 'document.pdf'}
         language={langKey}
+        pricingCatalog={pricingCatalog}
         previewData={pdfPreviewModal?.previewData || null}
         pdfByteLength={pdfPreviewModal?.pdfByteLength}
         isValidPdf={pdfPreviewModal?.isValidPdf}

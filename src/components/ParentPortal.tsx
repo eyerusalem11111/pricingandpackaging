@@ -1,6 +1,20 @@
 import React, { useState, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { PaymentRecord, MonthlyReport, SupportedLanguage, CurrentUser, OnlineTutoringAssignment, PaymentNotificationRecord } from '../types';
+import {
+  PaymentRecord,
+  MonthlyReport,
+  SupportedLanguage,
+  CurrentUser,
+  OnlineTutoringAssignment,
+  PaymentNotificationRecord,
+  PricingCatalogConfig,
+  ParentRegistration19,
+  PricingPackageTierId,
+  PricingServiceCategoryId,
+  PricingCurriculumTrackId,
+} from '../types';
+import { getPricingTranslations } from '../data/pricingTranslations';
+import { ParentPricingPackagesDesk } from './ParentPricingPackagesDesk';
 import { getPaymentNotificationTranslations } from '../data/paymentNotificationTranslations';
 import { createReceiptPlaceholder } from '../data/initialData';
 import { PORTAL_TRANSLATIONS } from '../data/portalTranslations';
@@ -130,6 +144,21 @@ interface ParentPortalProps {
   onlineTutoringAssignments?: OnlineTutoringAssignment[];
   onOpenOnlineTutoringRoom?: (assignment: OnlineTutoringAssignment) => void;
   paymentNotifications?: PaymentNotificationRecord[];
+  pricingCatalog?: PricingCatalogConfig;
+  parentRegistrations?: ParentRegistration19[];
+  onRequestPackageSwitch?: (payload: {
+    tier: PricingPackageTierId;
+    category: PricingServiceCategoryId;
+    curriculumTrack: PricingCurriculumTrackId;
+    levelId: string;
+    levelLabel: string;
+    quotedRateEtb: number;
+    billingUnit: string;
+    paymentRouting: string;
+    replacementGuarantee: string;
+    snapshotVersion: number;
+    reason?: string;
+  }) => Promise<void> | void;
 }
 
 export const ParentPortal: React.FC<ParentPortalProps> = ({
@@ -149,6 +178,9 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
   onlineTutoringAssignments = [],
   onOpenOnlineTutoringRoom,
   paymentNotifications = [],
+  pricingCatalog,
+  parentRegistrations,
+  onRequestPackageSwitch,
 }) => {
 
   const pp = useMemo(() => (PORTAL_TRANSLATIONS[language] ? PORTAL_TRANSLATIONS[language].parent : PORTAL_TRANSLATIONS.en.parent), [language]);
@@ -156,6 +188,7 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
   const extraTr = useMemo(() => PORTAL_EXTRA_TRANSLATIONS[language] || PORTAL_EXTRA_TRANSLATIONS.en, [language]);
   const deskT = useMemo(() => getDeskLocalization(language), [language]);
   const admTr = useMemo(() => getAdminMultilingualTranslations(language), [language]);
+  const prTr = useMemo(() => getPricingTranslations(language), [language]);
   const officialAccounts = useMemo(() => getLocalizedOfficialPaymentAccounts(language), [language]);
   const [internalActiveTab, setInternalActiveTab] = useState<ParentDeskTab>(activeDesk || 'payments');
   const activeTab = activeDesk ?? internalActiveTab;
@@ -315,23 +348,26 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
   const matchedParentReg = React.useMemo(() => {
     if (!verifyActiveSnapshotOwner(currentUser?.id)) return null;
     const normEmail = (currentUser?.email || '').trim().toLowerCase();
+    const matchFn = (p: any) => {
+      if (!p) return false;
+      const pEmail = String(p.email || '').trim().toLowerCase();
+      if (normEmail) return pEmail === normEmail;
+      return Boolean(currentUser?.id && p.id === currentUser.id);
+    };
+    if (Array.isArray(parentRegistrations) && parentRegistrations.length > 0) {
+      const fromProp = parentRegistrations.find(matchFn);
+      if (fromProp) return fromProp;
+    }
     try {
       const raw = safeStorage.getItem('ador_parent_registrations') || localStorage.getItem('ador_parent_registrations');
       if (!raw) return null;
       const list = JSON.parse(raw);
       if (!Array.isArray(list)) return null;
-      return (
-        list.find((p: any) => {
-          if (!p) return false;
-          const pEmail = String(p.email || '').trim().toLowerCase();
-          if (normEmail) return pEmail === normEmail;
-          return Boolean(currentUser?.id && p.id === currentUser.id);
-        }) || null
-      );
+      return list.find(matchFn) || null;
     } catch {
       return null;
     }
-  }, [currentUser?.id, currentUser?.email, currentUser?.avatarUrl, parentRegsVersion]);
+  }, [currentUser?.id, currentUser?.email, currentUser?.avatarUrl, parentRegsVersion, parentRegistrations]);
 
   // Dynamic Parent Information (Adapting strictly to registration and active account)
   const parentDisplayName = currentUser?.name || matchedParentReg?.parentFullName || 'Registered Parent';
@@ -1577,6 +1613,36 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
                   />
                 </div>
 
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-desk-nav={PARENT_DESK_TO_SLUG.pricing}
+                    aria-current={activeTab === 'pricing' ? 'page' : undefined}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      selectDesk('pricing', { fromDrawer: true });
+                    }}
+                    className={`flex-1 min-w-0 text-left px-4 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center justify-between border ${activeTab === 'pricing' ? 'bg-[#004AAD] text-white border-[#004AAD] shadow-md' : 'bg-white text-[#004AAD] border-[#004AAD] hover:bg-[#004AAD] hover:text-white'}`}
+                  >
+                    <span className="truncate">{prTr.deskTabLabel}</span>
+                    {matchedParentReg?.selectedPackageTier && (
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border shrink-0 ms-1.5 ${activeTab === 'pricing' ? 'bg-white text-[#004AAD] border-white' : 'bg-[#004AAD] text-white border-[#004AAD]'}`}>
+                        {matchedParentReg.selectedPackageTier === 'basic'
+                          ? prTr.tierBasicName
+                          : matchedParentReg.selectedPackageTier === 'premium'
+                          ? prTr.tierPremiumName
+                          : prTr.tierStandardName}
+                      </span>
+                    )}
+                  </button>
+                  <DrawerDeskCopyButton
+                    isActiveRow={activeTab === 'pricing'}
+                    isCopied={copiedDeskSlug === PARENT_DESK_TO_SLUG.pricing}
+                    onCopy={() => handleCopyParentDeskLink('pricing')}
+                    deskLabel={getDeskDisplayLabel('parent', 'pricing')}
+                  />
+                </div>
+
                 {myActiveAssignments.length > 0 && (
                   <div className="flex items-center gap-1.5">
                     <button
@@ -1873,6 +1939,29 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
           {repliedInquiriesCount > 0 && (
             <span className="px-2 py-0.5 text-xs rounded-full bg-[#004AAD] dark:bg-white text-white dark:text-[#004AAD] font-extrabold">
               {repliedInquiriesCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          id="parent-tab-pricing"
+          type="button"
+          aria-current={activeTab === 'pricing' ? 'page' : undefined}
+          onClick={() => selectDesk('pricing')}
+          className={`pb-4 px-2 sm:px-4 text-sm font-bold flex items-center gap-2 border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+            activeTab === 'pricing'
+              ? 'border-[#004AAD] dark:border-white text-[#004AAD] dark:text-white'
+              : 'border-transparent text-[#004AAD] dark:text-white'
+          }`}
+        >
+          <span>{prTr.deskTabLabel}</span>
+          {matchedParentReg?.selectedPackageTier && (
+            <span className="px-2 py-0.5 text-[10px] rounded-full bg-[#004AAD] dark:bg-white text-white dark:text-[#004AAD] font-black">
+              {matchedParentReg.selectedPackageTier === 'basic'
+                ? prTr.tierBasicName
+                : matchedParentReg.selectedPackageTier === 'premium'
+                ? prTr.tierPremiumName
+                : prTr.tierStandardName}
             </span>
           )}
         </button>
@@ -3911,6 +4000,29 @@ export const ParentPortal: React.FC<ParentPortalProps> = ({
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* PRICING & PACKAGES DESK FOR PARENT */}
+      {activeTab === 'pricing' && (
+        <div
+          data-desk-panel={PARENT_DESK_TO_SLUG.pricing}
+          data-desk-label={getDeskDisplayLabel('parent', 'pricing')}
+          {...deskContextHandlers}
+        >
+          <ParentPricingPackagesDesk
+            pricingCatalog={pricingCatalog}
+            matchedParentReg={matchedParentReg}
+            language={language}
+            onRequestPackageSwitch={onRequestPackageSwitch}
+            deskHeaderRight={
+              <DeskCopyLinkButton
+                isCopied={copiedDeskSlug === PARENT_DESK_TO_SLUG.pricing}
+                onCopy={() => handleCopyParentDeskLink('pricing')}
+                deskLabel={getDeskDisplayLabel('parent', 'pricing')}
+              />
+            }
+          />
         </div>
       )}
 

@@ -99,8 +99,11 @@ export interface UserUniquenessCheckItem {
   phone?: string;
   role?: 'parent' | 'tutor' | 'admin' | 'guest';
   status?: string;
+  profileStatus?: string;
   deletedAt?: number | string | null;
   isDeleted?: boolean;
+  deleted?: boolean;
+  archived?: boolean;
 }
 
 export interface UniquenessCheckResult {
@@ -148,9 +151,19 @@ export function checkRegistrationUniqueness(
 
   for (const user of existingUsers) {
     if (!user) continue;
-    // Skip deleted/purged records so deleted users can re-register cleanly
+    // Skip deleted/archived/purged records so deleted users or reused slot IDs never collide
     const normStatus = String(user.status || '').trim().toLowerCase();
-    if (user.isDeleted === true || Boolean(user.deletedAt) || normStatus === 'deleted') {
+    const normProfileStatus = String(user.profileStatus || '').trim().toUpperCase();
+    if (
+      user.isDeleted === true ||
+      user.deleted === true ||
+      user.archived === true ||
+      Boolean(user.deletedAt) ||
+      normStatus === 'deleted' ||
+      normStatus === 'archived' ||
+      normProfileStatus === 'DELETED' ||
+      normProfileStatus === 'ARCHIVED'
+    ) {
       continue;
     }
     // If editing same user, skip

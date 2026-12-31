@@ -545,6 +545,7 @@ interface UnifiedPortalState {
   parentTutorRequests: any[];
   parentInquiries: any[];
   tutorResignations: any[];
+  pricingPackages: any[];
   auditHistory: any[];
   trashVault: any[];
   credentials: Record<string, CredentialRecord>;
@@ -574,6 +575,7 @@ const createEmptyUnifiedState = (): UnifiedPortalState => ({
   parentTutorRequests: [],
   parentInquiries: [],
   tutorResignations: [],
+  pricingPackages: [],
   auditHistory: [],
   trashVault: [],
   credentials: {},
@@ -1435,6 +1437,7 @@ const COLLECTION_KEYS: (keyof Omit<UnifiedPortalState, 'credentials' | 'deletedI
   'parentTutorRequests',
   'parentInquiries',
   'tutorResignations',
+  'pricingPackages',
   'auditHistory',
   'trashVault',
 ];
@@ -2742,6 +2745,7 @@ const handlePostUnifiedState = (req: express.Request, res: express.Response) => 
       delete body.parents;
       delete body.parentRegistrations;
       delete body.subAdmins;
+      delete body.pricingPackages;
       const ownTutorFilter = (rows: any[]) =>
         rows.filter((rec) => {
           const recEm = getItemEmailIdentity(rec);
@@ -2755,6 +2759,7 @@ const handlePostUnifiedState = (req: express.Request, res: express.Response) => 
       delete body.tutorRegistrations;
       delete body.jobs;
       delete body.subAdmins;
+      delete body.pricingPackages;
       const ownParentFilter = (rows: any[]) =>
         rows.filter((rec) => {
           const recEm = getItemEmailIdentity(rec);

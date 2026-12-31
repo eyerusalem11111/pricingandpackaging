@@ -13,6 +13,7 @@ import {
   sendPasswordResetEmail, 
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
+  signOut,
   verifyPasswordResetCode,
   confirmPasswordReset
 } from 'firebase/auth';
@@ -22,14 +23,20 @@ import {
   getStoredRegistrations,
   getPersistedDeletedIds,
   isRecordDeletedByMap,
+  isSoftDeletedOrArchivedRecord,
+  removePersistedDeletedIds,
+  clearStaleUidCredentialsAndFlags,
   clearRoleSessionState,
+  clearAllRoleSessionTokens,
 } from '../utils/safeStorage';
 import { formatShortParentId, formatShortTutorId, buildEmailBoundTutorId, buildEmailBoundParentId } from '../utils/idGenerator';
 import {
   syncCredentialsToServer,
   fetchServerCredential,
+  resetCredentialAndSyncCircuitBreaker,
   clearSessionOnServer,
   findDeletedAccountEntry,
+  clearPersistedDeletedAccounts,
   ExpiredAccountNotice,
   clearStoredExpiredAccountNotice,
 } from '../utils/syncManager';
@@ -109,10 +116,12 @@ export const SignInModal: React.FC<SignInModalProps> = ({
   const [password, setPassword] = useState(''); // Initialized empty - no dangerous auto-filled password
   const [showSignInPassword, setShowSignInPassword] = useState(false);
   const [signInError, setSignInError] = useState('');
+  const [signInRetryable, setSignInRetryable] = useState(false);
   const [expiredAccountAlert, setExpiredAccountAlert] = useState<ExpiredAccountNotice | null>(expiredAccountNotice);
   const [isSubmittingSignIn, setIsSubmittingSignIn] = useState(false);
   const [copiedInviteRoute, setCopiedInviteRoute] = useState<DedicatedGatewayRoute | null>(null);
   const isSubmittingSignInRef = React.useRef(false);
+  const isManualRetryRef = React.useRef(false);
 
   useEffect(() => {
     if (expiredAccountNotice && (expiredAccountNotice.role === 'parent' || expiredAccountNotice.role === 'tutor')) {
@@ -182,9 +191,11 @@ export const SignInModal: React.FC<SignInModalProps> = ({
     setPassword('');
     setShowSignInPassword(false);
     setSignInError('');
+    setSignInRetryable(false);
     setRecoveryError('');
     setIsSubmittingSignIn(false);
     isSubmittingSignInRef.current = false;
+    isManualRetryRef.current = false;
     if (!isOpen) {
       setExpiredAccountAlert(null);
       return;
@@ -365,10 +376,12 @@ export const SignInModal: React.FC<SignInModalProps> = ({
     return INITIAL_SUBADMINS;
   })();
 
-  const handleCustomSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCustomSubmit = async (e?: React.FormEvent, submitOptions?: { isManualRetry?: boolean }) => {
+    e?.preventDefault();
     if (isSubmittingSignInRef.current) return;
+    isManualRetryRef.current = Boolean(submitOptions?.isManualRetry);
     setSignInError('');
+    setSignInRetryable(false);
     // Always clear any stale timeout/expired notice when the user submits sign-in
     setExpiredAccountAlert(null);
     clearStoredExpiredAccountNotice();
@@ -396,7 +409,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
       return Number(b.updatedAt || 0) >= Number(a.updatedAt || 0) ? b : a;
     };
 
-    const resolveLocalAuthSnapshot = () => {
+    const resolveLocalAuthSnapshot = (firebaseUidHint?: string) => {
       const localPass =
         safeStorage.getItem(`ador_password_${normalizedEmail}`) ||
         safeStorage.getItem(`ador_password_${email.trim()}`);
@@ -411,19 +424,43 @@ export const SignInModal: React.FC<SignInModalProps> = ({
         normalizedEmail === 'counselor@adortutorial.com' ||
         normalizedEmail === 'eyerusalemmelaku1@gmail.com';
 
+      const currentAuthFbUid =
+        auth?.currentUser?.email?.trim().toLowerCase() === normalizedEmail
+          ? String(auth.currentUser?.uid || '').trim()
+          : '';
+      const cleanFbUid = String(firebaseUidHint || currentAuthFbUid || '').trim();
       const deletedMap = getPersistedDeletedIds();
       const isActiveMatch = (rec: any): boolean =>
         Boolean(rec) &&
-        String(rec.status || '').trim().toLowerCase() !== 'deleted' &&
-        !rec.deletedAt &&
+        !isSoftDeletedOrArchivedRecord(rec) &&
         !isRecordDeletedByMap(rec, deletedMap);
 
-      let matchedParentLocal: any =
-        propParentRegs.find((p: any) => isActiveMatch(p) && p?.email?.trim().toLowerCase() === normalizedEmail) || null;
-      let matchedTutorLocal: any =
-        propTutors.find((t: any) => isActiveMatch(t) && t?.email?.trim().toLowerCase() === normalizedEmail) || null;
-      let matchedTutorRegLocal: any =
-        propTutorRegs.find((t: any) => isActiveMatch(t) && t?.email?.trim().toLowerCase() === normalizedEmail) || null;
+      const findActiveRecordByUidThenEmail = (list: any[], extraFilter?: (rec: any) => boolean) => {
+        if (!Array.isArray(list) || list.length === 0) return null;
+        if (cleanFbUid) {
+          const byFbUid = list.find((r: any) => {
+            if (!isActiveMatch(r)) return false;
+            if (extraFilter && !extraFilter(r)) return false;
+            const rFbUid = String(r?.firebaseUid || r?.authUid || '').trim();
+            if (!rFbUid || rFbUid !== cleanFbUid) return false;
+            const rEmail = String(r?.email || r?.parentEmail || r?.tutorEmail || '').trim().toLowerCase();
+            return !normalizedEmail || !rEmail || rEmail === normalizedEmail;
+          });
+          if (byFbUid) return byFbUid;
+        }
+        return (
+          list.find((r: any) => {
+            if (!isActiveMatch(r)) return false;
+            if (extraFilter && !extraFilter(r)) return false;
+            const rEmail = String(r?.email || r?.parentEmail || r?.tutorEmail || '').trim().toLowerCase();
+            return Boolean(normalizedEmail && rEmail === normalizedEmail);
+          }) || null
+        );
+      };
+
+      let matchedParentLocal: any = findActiveRecordByUidThenEmail(propParentRegs);
+      let matchedTutorLocal: any = findActiveRecordByUidThenEmail(propTutors);
+      let matchedTutorRegLocal: any = findActiveRecordByUidThenEmail(propTutorRegs);
       let parsedParentsList: any[] = [];
       let parsedTutorsList: any[] = [];
       let parsedTutorRegsList: any[] = [];
@@ -433,21 +470,21 @@ export const SignInModal: React.FC<SignInModalProps> = ({
           const list = JSON.parse(storedParents);
           if (Array.isArray(list)) {
             parsedParentsList = list;
-            const fromStorage = list.find((p: any) => isActiveMatch(p) && p?.email?.trim().toLowerCase() === normalizedEmail) || null;
+            const fromStorage = findActiveRecordByUidThenEmail(list);
             matchedParentLocal = pickFresherRecord(matchedParentLocal, fromStorage);
           }
         }
-        if (!matchedParentLocal) {
-          matchedParentLocal = pendingRegs.find(
-            (r: any) => isActiveMatch(r) && (r.role === 'parent' || r.parentFullName) && r.email?.trim().toLowerCase() === normalizedEmail
-          );
-        }
+        const fromPendingParent = findActiveRecordByUidThenEmail(
+          pendingRegs,
+          (r: any) => Boolean(r.role === 'parent' || r.parentFullName)
+        );
+        matchedParentLocal = pickFresherRecord(matchedParentLocal, fromPendingParent);
         const storedTutors = safeStorage.getItem('ador_tutors');
         if (storedTutors) {
           const list = JSON.parse(storedTutors);
           if (Array.isArray(list)) {
             parsedTutorsList = list;
-            const fromStorage = list.find((t: any) => isActiveMatch(t) && t?.email?.trim().toLowerCase() === normalizedEmail) || null;
+            const fromStorage = findActiveRecordByUidThenEmail(list);
             matchedTutorLocal = pickFresherRecord(matchedTutorLocal, fromStorage);
           }
         }
@@ -456,15 +493,15 @@ export const SignInModal: React.FC<SignInModalProps> = ({
           const list = JSON.parse(storedRegs);
           if (Array.isArray(list)) {
             parsedTutorRegsList = list;
-            const fromStorage = list.find((t: any) => isActiveMatch(t) && t?.email?.trim().toLowerCase() === normalizedEmail) || null;
+            const fromStorage = findActiveRecordByUidThenEmail(list);
             matchedTutorRegLocal = pickFresherRecord(matchedTutorRegLocal, fromStorage);
           }
         }
-        if (!matchedTutorRegLocal) {
-          matchedTutorRegLocal = pendingRegs.find(
-            (r: any) => isActiveMatch(r) && (r.role === 'tutor' || r.fullName) && r.email?.trim().toLowerCase() === normalizedEmail
-          );
-        }
+        const fromPendingTutor = findActiveRecordByUidThenEmail(
+          pendingRegs,
+          (r: any) => Boolean(r.role === 'tutor' || r.fullName)
+        );
+        matchedTutorRegLocal = pickFresherRecord(matchedTutorRegLocal, fromPendingTutor);
       } catch (e) {}
 
       const matchedExistingUserLocal = (existingUsers || []).find(
@@ -472,21 +509,25 @@ export const SignInModal: React.FC<SignInModalProps> = ({
       );
 
       const hasDeletedRecordInLists = (roleToCheck: 'parent' | 'tutor'): boolean => {
-        if (!normalizedEmail) return false;
-        const emailMatches = (r: any) =>
-          String(r?.email || r?.parentEmail || r?.tutorEmail || '').trim().toLowerCase() === normalizedEmail;
+        if (!normalizedEmail && !cleanFbUid) return false;
+        const identityMatches = (r: any) => {
+          const rEmail = String(r?.email || r?.parentEmail || r?.tutorEmail || '').trim().toLowerCase();
+          const rFbUid = String(r?.firebaseUid || r?.authUid || '').trim();
+          if (cleanFbUid && rFbUid && rFbUid === cleanFbUid) return true;
+          return Boolean(normalizedEmail && rEmail === normalizedEmail);
+        };
         if (roleToCheck === 'parent') {
           const allP: any[] = [...propParentRegs, ...pendingRegs, ...parsedParentsList];
-          return allP.some((r) => r && emailMatches(r) && !isActiveMatch(r));
+          return allP.some((r) => r && identityMatches(r) && !isActiveMatch(r));
         }
         const allT: any[] = [...propTutors, ...propTutorRegs, ...pendingRegs, ...parsedTutorsList, ...parsedTutorRegsList];
-        return allT.some((r) => r && emailMatches(r) && !isActiveMatch(r));
+        return allT.some((r) => r && identityMatches(r) && !isActiveMatch(r));
       };
 
       const deletedEntryParent =
-        !matchedParentLocal ? findDeletedAccountEntry('parent', '', normalizedEmail) : null;
+        !matchedParentLocal ? findDeletedAccountEntry('parent', '', normalizedEmail, cleanFbUid) : null;
       const deletedEntryTutor =
-        !matchedTutorLocal && !matchedTutorRegLocal ? findDeletedAccountEntry('tutor', '', normalizedEmail) : null;
+        !matchedTutorLocal && !matchedTutorRegLocal ? findDeletedAccountEntry('tutor', '', normalizedEmail, cleanFbUid) : null;
 
       return {
         storedPassword: localPass,
@@ -526,31 +567,36 @@ export const SignInModal: React.FC<SignInModalProps> = ({
       let timerId: ReturnType<typeof setTimeout> | null = null;
       try {
         const result = await Promise.race([
-          fetchServerCredential(normalizedEmail).catch(() => ({
+          fetchServerCredential(normalizedEmail, {
+            userInitiatedSubmit: true,
+            manualRetry: isManualRetryRef.current,
+          }).catch(() => ({
             email: normalizedEmail,
             password: '',
             role: '',
             timedOut: true,
+            connectionError: true,
           })),
-          new Promise<{ email: string; password: string; role: string; timedOut: true }>((resolve) => {
+          new Promise<{ email: string; password: string; role: string; timedOut: true; connectionError: true }>((resolve) => {
             timerId = setTimeout(
-              () => resolve({ email: normalizedEmail, password: '', role: '', timedOut: true }),
+              () => resolve({ email: normalizedEmail, password: '', role: '', timedOut: true, connectionError: true }),
               8000
             );
           }),
         ]);
-        if (result?.timedOut) {
+        if (result?.timedOut || result?.connectionError) {
           serverLookupTimedOut = true;
         }
         return result;
       } finally {
+        isManualRetryRef.current = false;
         if (timerId !== null) clearTimeout(timerId);
       }
     };
 
-    if (!localPasswordMatched) {
+    if (!localPasswordMatched && passValidation.isValid && Boolean(trimmedPassword)) {
       // Account not cached locally or password changed on another device:
-      // Run lightweight single-record credential lookup with generous 8.0s timeout for slow mobile networks.
+      // Only fetch on explicit form submit with valid password format; respects circuit-breaker & backoff.
       serverCredFetched = true;
       serverCred = await lookupServerCredentialSafe();
       storedPassword = serverCred?.password || snap.storedPassword;
@@ -588,20 +634,34 @@ export const SignInModal: React.FC<SignInModalProps> = ({
     }
 
     // Cross-device Firebase Authentication verification helper (bounded to 8.0s max for slow mobile networks)
-    const verifyViaFirebaseCrossDevice = async (): Promise<{ ok: boolean; timedOut: boolean }> => {
+    const verifyViaFirebaseCrossDevice = async (): Promise<{
+      ok: boolean;
+      timedOut: boolean;
+      uid: string;
+      errorCode?: string;
+    }> => {
       let timerId: ReturnType<typeof setTimeout> | null = null;
       try {
         return await Promise.race([
-          signInWithEmailAndPassword(auth, normalizedEmail, trimmedPassword).then(() => ({
-            ok: true,
-            timedOut: false,
-          })),
-          new Promise<{ ok: boolean; timedOut: boolean }>((resolve) => {
-            timerId = setTimeout(() => resolve({ ok: false, timedOut: true }), 8000);
+          signInWithEmailAndPassword(auth, normalizedEmail, trimmedPassword)
+            .then((cred) => ({
+              ok: true,
+              timedOut: false,
+              uid: String(cred?.user?.uid || '').trim(),
+              errorCode: '',
+            }))
+            .catch((err: any) => ({
+              ok: false,
+              timedOut: false,
+              uid: '',
+              errorCode: String(err?.code || err?.message || '').trim(),
+            })),
+          new Promise<{ ok: boolean; timedOut: boolean; uid: string; errorCode?: string }>((resolve) => {
+            timerId = setTimeout(() => resolve({ ok: false, timedOut: true, uid: '', errorCode: 'auth/timeout' }), 8000);
           }),
         ]);
-      } catch {
-        return { ok: false, timedOut: false };
+      } catch (err: any) {
+        return { ok: false, timedOut: false, uid: '', errorCode: String(err?.code || '').trim() };
       } finally {
         if (timerId !== null) clearTimeout(timerId);
       }
@@ -624,7 +684,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
         if (!serverCred && !serverCredFetched) {
           serverCredFetched = true;
           serverCred = await lookupServerCredentialSafe();
-          if (serverCred?.timedOut) adminTimedOut = true;
+          if (serverCred?.timedOut || serverCred?.connectionError) adminTimedOut = true;
           if (serverCred?.password && trimmedPassword === serverCred.password) {
             adminAuthOk = true;
           }
@@ -638,6 +698,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
 
       if (!adminAuthOk) {
         if (adminTimedOut) {
+          setSignInRetryable(true);
           setSignInError(authTr.connectionTimedOutRetry);
           return;
         }
@@ -671,6 +732,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
         pickProfilePhotoFromRecord(matchedExistingUser) ||
         '';
 
+      clearAllRoleSessionTokens();
       onSignIn({
         id: effectiveSubAdmin?.id || (resolvedDesignation === 'super_admin' ? 'admin-super-1' : `admin-${resolvedDesignation}`),
         role: 'admin',
@@ -723,13 +785,14 @@ export const SignInModal: React.FC<SignInModalProps> = ({
       let isParentPasswordMatch = Boolean(expectedParentPass && trimmedPassword === expectedParentPass);
       let hasStoredParentRole = serverCred?.role === 'parent';
       let firebaseValid = false;
+      let fbParentErrorCode = '';
       let authTimedOut = serverLookupTimedOut;
 
       if (!isParentPasswordMatch && passValidation.isValid) {
-        if ((!serverCred || serverCred.timedOut) && !serverCredFetched) {
+        if ((!serverCred || serverCred.timedOut || serverCred.connectionError) && !serverCredFetched) {
           serverCredFetched = true;
           serverCred = await lookupServerCredentialSafe();
-          if (serverCred?.timedOut) authTimedOut = true;
+          if (serverCred?.timedOut || serverCred?.connectionError) authTimedOut = true;
           if (serverCred?.role === 'parent') hasStoredParentRole = true;
           if (serverCred?.password && trimmedPassword === serverCred.password) {
             isParentPasswordMatch = true;
@@ -742,6 +805,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
         if (!isParentPasswordMatch) {
           const fbRes = await verifyViaFirebaseCrossDevice();
           firebaseValid = fbRes.ok;
+          fbParentErrorCode = String(fbRes.errorCode || '');
           if (fbRes.timedOut) authTimedOut = true;
         }
       }
@@ -753,7 +817,8 @@ export const SignInModal: React.FC<SignInModalProps> = ({
       }
 
       if (!matchedParent && !isBaselineParent && !hasStoredParentRole && matchedExistingUser?.role !== 'parent' && !firebaseValid) {
-        if (authTimedOut) {
+        if (authTimedOut || fbParentErrorCode === 'auth/too-many-requests') {
+          setSignInRetryable(true);
           setSignInError(authTr.connectionTimedOutRetry);
           return;
         }
@@ -762,8 +827,13 @@ export const SignInModal: React.FC<SignInModalProps> = ({
       }
 
       if (!passValidation.isValid || (!isParentPasswordMatch && !firebaseValid)) {
-        if (authTimedOut) {
+        if (authTimedOut || fbParentErrorCode === 'auth/too-many-requests') {
+          setSignInRetryable(true);
           setSignInError(authTr.connectionTimedOutRetry);
+          return;
+        }
+        if (fbParentErrorCode === 'auth/user-not-found') {
+          setSignInError(gw.signInInvalidParentError);
           return;
         }
         setSignInError(authTr.incorrectPasswordAlert || 'Incorrect password. Please verify your credentials.');
@@ -791,6 +861,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
         pickProfilePhotoFromRecord(matchedExistingUser) ||
         '';
 
+      clearAllRoleSessionTokens();
       onSignIn({
         id: resolvedParentId,
         role: 'parent',
@@ -804,54 +875,73 @@ export const SignInModal: React.FC<SignInModalProps> = ({
     }
 
     // Tutor Sign-In — Strict Database-Backed Verification (Zero Demo Fallbacks)
+    let resolvedMatchedTutor = matchedTutor;
+    let resolvedMatchedTutorReg = matchedTutorReg;
+    let signedInFirebaseUid = String(
+      serverCred?.firebaseUid ||
+        (auth?.currentUser?.email?.trim().toLowerCase() === normalizedEmail ? auth.currentUser?.uid : '') ||
+        ''
+    ).trim();
+
     const showServerConfirmedRemovedTutorNotice = () => {
       setSignInError('');
       setPassword('');
       setExpiredAccountAlert({ role: 'tutor', email: normalizedEmail, at: Date.now() });
       clearRoleSessionState('tutor');
-      clearSessionOnServer('tutor', matchedTutor?.id || matchedTutorReg?.id, normalizedEmail).catch(() => {});
+      clearSessionOnServer('tutor', resolvedMatchedTutor?.id || resolvedMatchedTutorReg?.id, normalizedEmail).catch(() => {});
     };
 
     const expectedTutorPass =
       storedPassword ||
-      matchedTutorReg?.password ||
-      matchedTutor?.password ||
+      resolvedMatchedTutorReg?.password ||
+      resolvedMatchedTutor?.password ||
       '';
 
     let isTutorPasswordMatch = Boolean(expectedTutorPass && trimmedPassword === expectedTutorPass);
     let hasStoredTutorRole = serverCred?.role === 'tutor';
     let firebaseTutorValid = false;
+    let fbTutorErrorCode = '';
     let tutorAuthTimedOut = serverLookupTimedOut;
 
     if (!isTutorPasswordMatch && passValidation.isValid) {
-      if ((!serverCred || serverCred.timedOut) && !serverCredFetched) {
+      if ((!serverCred || serverCred.timedOut || serverCred.connectionError) && !serverCredFetched) {
         serverCredFetched = true;
         serverCred = await lookupServerCredentialSafe();
-        if (serverCred?.timedOut) tutorAuthTimedOut = true;
+        if (serverCred?.timedOut || serverCred?.connectionError) tutorAuthTimedOut = true;
         if (serverCred?.role === 'tutor') hasStoredTutorRole = true;
+        if (serverCred?.firebaseUid && !signedInFirebaseUid) signedInFirebaseUid = String(serverCred.firebaseUid).trim();
         if (serverCred?.password && trimmedPassword === serverCred.password) {
           isTutorPasswordMatch = true;
         }
       }
-      if (!matchedTutor && !matchedTutorReg && serverCred?.accountDeleted === true) {
+      if (!resolvedMatchedTutor && !resolvedMatchedTutorReg && serverCred?.accountDeleted === true) {
         showServerConfirmedRemovedTutorNotice();
         return;
       }
       if (!isTutorPasswordMatch) {
         const fbRes = await verifyViaFirebaseCrossDevice();
         firebaseTutorValid = fbRes.ok;
+        fbTutorErrorCode = String(fbRes.errorCode || '');
+        if (fbRes.uid) signedInFirebaseUid = fbRes.uid;
         if (fbRes.timedOut) tutorAuthTimedOut = true;
       }
     }
 
-    // Only show removed-account notice when explicitly confirmed by server (never on timeout or stale local cache)
-    if (!matchedTutor && !matchedTutorReg && serverCred?.accountDeleted === true) {
+    if (signedInFirebaseUid && (!resolvedMatchedTutor || !resolvedMatchedTutorReg)) {
+      const uidSnap = resolveLocalAuthSnapshot(signedInFirebaseUid);
+      if (!resolvedMatchedTutor && uidSnap.matchedTutor) resolvedMatchedTutor = uidSnap.matchedTutor;
+      if (!resolvedMatchedTutorReg && uidSnap.matchedTutorReg) resolvedMatchedTutorReg = uidSnap.matchedTutorReg;
+    }
+
+    // Only show removed-account notice when explicitly confirmed by server AND no active/pending record exists
+    if (!resolvedMatchedTutor && !resolvedMatchedTutorReg && serverCred?.accountDeleted === true) {
       showServerConfirmedRemovedTutorNotice();
       return;
     }
 
-    if (!matchedTutor && !matchedTutorReg && !isBaselineTutor && !hasStoredTutorRole && matchedExistingUser?.role !== 'tutor' && !firebaseTutorValid) {
-      if (tutorAuthTimedOut) {
+    if (!resolvedMatchedTutor && !resolvedMatchedTutorReg && !isBaselineTutor && !hasStoredTutorRole && matchedExistingUser?.role !== 'tutor' && !firebaseTutorValid) {
+      if (tutorAuthTimedOut || fbTutorErrorCode === 'auth/too-many-requests') {
+        setSignInRetryable(true);
         setSignInError(authTr.connectionTimedOutRetry);
         return;
       }
@@ -860,8 +950,13 @@ export const SignInModal: React.FC<SignInModalProps> = ({
     }
 
     if (!passValidation.isValid || (!isTutorPasswordMatch && !firebaseTutorValid)) {
-      if (tutorAuthTimedOut) {
+      if (tutorAuthTimedOut || fbTutorErrorCode === 'auth/too-many-requests') {
+        setSignInRetryable(true);
         setSignInError(authTr.connectionTimedOutRetry);
+        return;
+      }
+      if (fbTutorErrorCode === 'auth/user-not-found') {
+        setSignInError(gw.signInInvalidTutorError);
         return;
       }
       setSignInError(authTr.incorrectPasswordAlert || 'Incorrect password. Please verify your credentials.');
@@ -872,8 +967,8 @@ export const SignInModal: React.FC<SignInModalProps> = ({
     onClearExpiredNotice?.();
 
     const actualName =
-      matchedTutor?.name ||
-      matchedTutorReg?.fullName ||
+      resolvedMatchedTutor?.name ||
+      resolvedMatchedTutorReg?.fullName ||
       serverCred?.name ||
       matchedExistingUser?.name ||
       normalizedEmail.split('@')[0];
@@ -885,26 +980,75 @@ export const SignInModal: React.FC<SignInModalProps> = ({
       name: actualName,
     }).catch(() => {});
 
-    const actualPhone = matchedTutor?.phone || matchedTutorReg?.phoneNumber || matchedExistingUser?.phone || '';
-    const resolvedTutorId = (matchedTutorReg?.id || matchedTutor?.id)
-      ? formatShortTutorId(matchedTutorReg?.id || matchedTutor?.id)
+    const actualPhone = resolvedMatchedTutor?.phone || resolvedMatchedTutorReg?.phoneNumber || matchedExistingUser?.phone || '';
+    const resolvedTutorId = (resolvedMatchedTutorReg?.id || resolvedMatchedTutor?.id)
+      ? formatShortTutorId(resolvedMatchedTutorReg?.id || resolvedMatchedTutor?.id)
       : buildEmailBoundTutorId(normalizedEmail, [...propTutors, ...propTutorRegs]);
-    const tUpd = Number((matchedTutor as any)?.updatedAt || 0);
-    const rUpd = Number((matchedTutorReg as any)?.updatedAt || 0);
+    const effectiveFirebaseUid =
+      signedInFirebaseUid ||
+      String(resolvedMatchedTutor?.firebaseUid || resolvedMatchedTutor?.authUid || resolvedMatchedTutorReg?.firebaseUid || '').trim();
+
+    if (effectiveFirebaseUid && (resolvedMatchedTutor || resolvedMatchedTutorReg)) {
+      const staleOldUids = Array.from(
+        new Set(
+          [
+            resolvedMatchedTutor?.firebaseUid,
+            resolvedMatchedTutor?.authUid,
+            resolvedMatchedTutorReg?.firebaseUid,
+            resolvedMatchedTutorReg?.authUid,
+          ]
+            .map((v) => String(v || '').trim())
+            .filter((v) => v && v !== effectiveFirebaseUid)
+        )
+      );
+      if (staleOldUids.length > 0) {
+        clearStaleUidCredentialsAndFlags(staleOldUids);
+      }
+      clearPersistedDeletedAccounts([normalizedEmail, effectiveFirebaseUid, `uid:${effectiveFirebaseUid}`, ...staleOldUids]);
+      removePersistedDeletedIds([normalizedEmail, effectiveFirebaseUid, `uid:${effectiveFirebaseUid}`, ...staleOldUids]);
+    }
+
+    if (!firebaseTutorValid && auth?.currentUser) {
+      const currentFbEmail = String(auth.currentUser.email || '').trim().toLowerCase();
+      if (currentFbEmail && currentFbEmail !== normalizedEmail) {
+        signOut(auth).catch(() => {});
+      }
+    }
+
+    const tUpd = Number((resolvedMatchedTutor as any)?.updatedAt || 0);
+    const rUpd = Number((resolvedMatchedTutorReg as any)?.updatedAt || 0);
     const avatarUrl =
       (tUpd >= rUpd
-        ? pickProfilePhotoFromRecord(matchedTutor) || pickProfilePhotoFromRecord(matchedTutorReg)
-        : pickProfilePhotoFromRecord(matchedTutorReg) || pickProfilePhotoFromRecord(matchedTutor)) ||
+        ? pickProfilePhotoFromRecord(resolvedMatchedTutor) || pickProfilePhotoFromRecord(resolvedMatchedTutorReg)
+        : pickProfilePhotoFromRecord(resolvedMatchedTutorReg) || pickProfilePhotoFromRecord(resolvedMatchedTutor)) ||
       pickProfilePhotoFromRecord(matchedExistingUser) ||
       '';
     const isApproved =
       isBaselineTutor ||
-      matchedTutor?.membershipStatus === 'verified' ||
-      matchedTutor?.accreditationStatus === 'approved' ||
-      matchedTutorReg?.membershipStatus === 'verified' ||
-      matchedTutorReg?.status === 'verified' ||
-      matchedTutorReg?.status === 'approved';
+      resolvedMatchedTutor?.profileStatus === 'PROFILE_APPROVED' ||
+      resolvedMatchedTutor?.accreditationStatus === 'approved' ||
+      (resolvedMatchedTutor as any)?.status === 'approved' ||
+      resolvedMatchedTutor?.membershipStatus === 'verified' ||
+      resolvedMatchedTutorReg?.profileStatus === 'PROFILE_APPROVED' ||
+      resolvedMatchedTutorReg?.accreditationStatus === 'approved' ||
+      resolvedMatchedTutorReg?.membershipStatus === 'verified' ||
+      resolvedMatchedTutorReg?.status === 'verified' ||
+      resolvedMatchedTutorReg?.status === 'approved';
+    const hasMatchedRecord = Boolean(resolvedMatchedTutor || resolvedMatchedTutorReg);
+    const resolvedMembership500Status =
+      resolvedMatchedTutor?.membership500Status === 'VERIFIED' ||
+      resolvedMatchedTutor?.membershipStatus === 'verified' ||
+      resolvedMatchedTutorReg?.membership500Status === 'VERIFIED' ||
+      resolvedMatchedTutorReg?.membershipStatus === 'verified'
+        ? ('VERIFIED' as const)
+        : resolvedMatchedTutor?.membership500Status === 'RECEIPT_SUBMITTED' ||
+          resolvedMatchedTutor?.membershipStatus === 'pending_verification' ||
+          resolvedMatchedTutorReg?.membership500Status === 'RECEIPT_SUBMITTED' ||
+          resolvedMatchedTutorReg?.membershipStatus === 'pending_verification'
+        ? ('RECEIPT_SUBMITTED' as const)
+        : ('UNPAID' as const);
 
+    clearAllRoleSessionTokens();
     onSignIn({
       id: resolvedTutorId,
       role: 'tutor',
@@ -913,6 +1057,13 @@ export const SignInModal: React.FC<SignInModalProps> = ({
       phone: actualPhone,
       avatarUrl: avatarUrl,
       isVerified: isApproved,
+      ...(hasMatchedRecord
+        ? {
+            profileStatus: isApproved ? ('PROFILE_APPROVED' as const) : ('PENDING_VERIFICATION' as const),
+            membership500Status: resolvedMembership500Status,
+          }
+        : {}),
+      ...(effectiveFirebaseUid ? { firebaseUid: effectiveFirebaseUid } : {}),
     });
     } finally {
       isSubmittingSignInRef.current = false;
@@ -1301,26 +1452,42 @@ export const SignInModal: React.FC<SignInModalProps> = ({
         }
       });
     } else if (effectiveRole === 'tutor') {
+      const resetDeletedMap = getPersistedDeletedIds();
+      const resetFbUid =
+        auth?.currentUser?.email?.trim().toLowerCase() === cleanEmail
+          ? String(auth.currentUser?.uid || '').trim()
+          : '';
+      const isResetActiveRec = (r: any) =>
+        Boolean(r) && !isSoftDeletedOrArchivedRecord(r) && !isRecordDeletedByMap(r, resetDeletedMap);
+      const findActiveTutorReset = (list: any[]) => {
+        if (!Array.isArray(list)) return null;
+        if (resetFbUid) {
+          const byUid = list.find(
+            (r: any) =>
+              isResetActiveRec(r) &&
+              String(r?.firebaseUid || r?.authUid || '').trim() === resetFbUid &&
+              (!r?.email || r.email.toLowerCase() === cleanEmail)
+          );
+          if (byUid) return byUid;
+        }
+        return list.find((r: any) => isResetActiveRec(r) && r?.email?.toLowerCase() === cleanEmail) || null;
+      };
       try {
+        const storedTutors = safeStorage.getItem('ador_tutors');
         const match =
-          propTutors.find((t: any) => t?.email?.toLowerCase() === cleanEmail) ||
-          (() => {
-            const storedTutors = safeStorage.getItem('ador_tutors');
-            return storedTutors ? JSON.parse(storedTutors).find((t: any) => t.email?.toLowerCase() === cleanEmail) : null;
-          })();
+          findActiveTutorReset(propTutors) ||
+          (storedTutors ? findActiveTutorReset(JSON.parse(storedTutors)) : null);
         if (match) {
           resolvedId = match.id || '';
           actualName = match.name || actualName;
           actualPhone = match.phone || '';
           avatarUrl = match.avatarUrl || '';
-          isApproved = match.membershipStatus === 'verified' || match.accreditationStatus === 'approved';
+          isApproved = match.membershipStatus === 'verified' || match.accreditationStatus === 'approved' || match.profileStatus === 'PROFILE_APPROVED';
         }
+        const storedTutorRegs = safeStorage.getItem('ador_tutor_registrations');
         const regMatch =
-          propTutorRegs.find((t: any) => t?.email?.toLowerCase() === cleanEmail) ||
-          (() => {
-            const storedTutorRegs = safeStorage.getItem('ador_tutor_registrations');
-            return storedTutorRegs ? JSON.parse(storedTutorRegs).find((t: any) => t.email?.toLowerCase() === cleanEmail) : null;
-          })();
+          findActiveTutorReset(propTutorRegs) ||
+          (storedTutorRegs ? findActiveTutorReset(JSON.parse(storedTutorRegs)) : null);
         if (regMatch) {
           resolvedId = resolvedId || regMatch.id || '';
           actualName = actualName === defaultName ? (regMatch.fullName || actualName) : actualName;
@@ -1330,7 +1497,8 @@ export const SignInModal: React.FC<SignInModalProps> = ({
             isApproved ||
             regMatch.membershipStatus === 'verified' ||
             regMatch.status === 'verified' ||
-            regMatch.status === 'approved';
+            regMatch.status === 'approved' ||
+            (regMatch as any).profileStatus === 'PROFILE_APPROVED';
         }
       } catch (e) {}
 
@@ -1342,15 +1510,17 @@ export const SignInModal: React.FC<SignInModalProps> = ({
         phone: actualPhone,
         avatarUrl: avatarUrl,
         isVerified: isApproved,
+        ...(resetFbUid ? { firebaseUid: resetFbUid } : {}),
       });
     } else {
+      const resetDeletedMap = getPersistedDeletedIds();
+      const isResetActiveParent = (p: any) =>
+        Boolean(p) && !isSoftDeletedOrArchivedRecord(p) && !isRecordDeletedByMap(p, resetDeletedMap);
       try {
+        const storedParents = safeStorage.getItem('ador_parent_registrations');
         const match =
-          propParentRegs.find((p: any) => p?.email?.toLowerCase() === cleanEmail) ||
-          (() => {
-            const storedParents = safeStorage.getItem('ador_parent_registrations');
-            return storedParents ? JSON.parse(storedParents).find((p: any) => p.email?.toLowerCase() === cleanEmail) : null;
-          })();
+          propParentRegs.find((p: any) => isResetActiveParent(p) && p?.email?.toLowerCase() === cleanEmail) ||
+          (storedParents ? JSON.parse(storedParents).find((p: any) => isResetActiveParent(p) && p?.email?.toLowerCase() === cleanEmail) : null);
         if (match) {
           resolvedId = match.id || '';
           actualName = match.parentFullName || actualName;
@@ -2024,9 +2194,29 @@ export const SignInModal: React.FC<SignInModalProps> = ({
               )}
 
               {signInError && (
-                <div className="p-3 rounded-xl bg-white border-2 border-[#004AAD] text-xs font-bold text-[#004AAD] flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 text-[#004AAD] shrink-0 mt-0.5" />
-                  <span>{signInError}</span>
+                <div
+                  role="alert"
+                  dir={language === 'ar' ? 'rtl' : 'ltr'}
+                  className="p-3 rounded-xl bg-white border-2 border-[#004AAD] text-xs font-bold text-[#004AAD] flex items-start justify-between gap-2.5"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 text-[#004AAD] shrink-0 mt-0.5" />
+                    <span className="leading-relaxed">{signInError}</span>
+                  </div>
+                  {signInRetryable && (
+                    <button
+                      type="button"
+                      disabled={isSubmittingSignIn}
+                      onClick={() => {
+                        resetCredentialAndSyncCircuitBreaker();
+                        void handleCustomSubmit(undefined, { isManualRetry: true });
+                      }}
+                      className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#004AAD] hover:bg-[#003a8c] text-white text-[11px] font-black transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3 h-3 text-white ${isSubmittingSignIn ? 'animate-spin' : ''}`} />
+                      <span>{authTr.retryConnectionBtn}</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -2045,6 +2235,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
                     onChange={e => {
                       setEmail(e.target.value);
                       if (signInError) setSignInError('');
+                      if (signInRetryable) setSignInRetryable(false);
                       if (expiredAccountAlert) {
                         setExpiredAccountAlert(null);
                         clearStoredExpiredAccountNotice();
@@ -2092,6 +2283,7 @@ export const SignInModal: React.FC<SignInModalProps> = ({
                       onChange={e => {
                         setPassword(e.target.value);
                         if (signInError) setSignInError('');
+                        if (signInRetryable) setSignInRetryable(false);
                         if (expiredAccountAlert) {
                           setExpiredAccountAlert(null);
                           clearStoredExpiredAccountNotice();

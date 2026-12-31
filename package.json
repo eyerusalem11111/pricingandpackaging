@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "9.9.102",
+  "version": "9.9.104",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
